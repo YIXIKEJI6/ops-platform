@@ -4,7 +4,10 @@ $ErrorActionPreference = 'Stop'
 foreach ($name in 'team-windows-nginx.ps1','team-windows-inventory.ps1') {
     $tokens = $null
     $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ServerDir $name), [ref]$tokens, [ref]$errors)
+    $path = Join-Path $ServerDir $name
+    # The SSH sampler decodes the same source as UTF-8 before compiling it.
+    $source = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, $path, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw (($errors | ForEach-Object { $_.Message }) -join ', ') }
     foreach ($item in $ast.EndBlock.Statements) {
         if ($item -is [System.Management.Automation.Language.FunctionDefinitionAst]) {

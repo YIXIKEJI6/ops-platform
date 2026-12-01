@@ -1,0 +1,36 @@
+{
+  "name": "yunxun-local-ops",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "build": "next build",
+    "demo": "node training/yunxun-internal-test/scripts/start.mjs .",
+    "start": "node --env-file-if-exists=.local/integrations.env server/start.ts",
+    "check": "tsc --noEmit",
+    "test": "node --test scripts/*.test.mjs",
+    "install:local": "python3 scripts/install_local.py",
+    "agent": "node server/host-agent.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@remixicon/react": "^4.9.0",
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "react-aria-components": "^1.22.1",
+    "react-dom": "19.3.1",
+    "tailwind-merge": "^3.7.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.3.3",
+    "@types/node": "22.20.5",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "postcss": "8.5.31",
+    "tailwindcss": "4.3.3",
+    "typescript": "5.9.3"
+  }
+}

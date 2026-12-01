@@ -1,0 +1,59 @@
+{
+  "operator": "项目值守",
+  "keyMinutes": 15,
+  "urgentMinutes": 5,
+  "projects": [
+    {
+      "id": "team-project",
+      "name": "我的项目",
+      "owner": "项目值守",
+      "personal": true
+    }
+  ],
+  "contacts": {
+    "项目值守": {}
+  },
+  "notificationChannels": {
+    "key": [
+      "企业微信"
+    ],
+    "urgent": [
+      "企业微信"
+    ]
+  },
+  "ecs": [
+    {
+      "project": "team-project",
+      "region": "cn-shanghai",
+      "instances": [
+        "i-example01"
+      ]
+    }
+  ],
+  "sshMonitors": [
+    {
+      "project": "team-project",
+      "instanceId": "i-example01",
+      "host": "ecs.example.invalid",
+      "port": 22,
+      "user": "opsreader",
+      "seconds": 60,
+      "knownHostsFile": "/path/to/yunxun_known_hosts",
+      "identityFile": "/path/to/yunxun_monitor"
+    }
+  ],
+  "routes": [
+    {
+      "project": "team-project",
+      "target": "i-example01",
+      "rule": "系统盘使用率",
+      "sshMetric": "disk",
+      "threshold": {
+        "key": 85,
+        "urgent": 95,
+        "direction": "above",
+        "unit": "%"
+      }
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+services:
+  member:
+    image: yunxun-workbench:${YUNXUN_IMAGE_TAG:?required}
+    platform: linux/amd64
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - target: ${YUNXUN_PORT:-8443}
+        published: "${YUNXUN_PORT:-8443}"
+        host_ip: ${YUNXUN_BIND_IP:?required}
+        protocol: tcp
+    volumes:
+      - workbench:/data
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: [CMD, node, deploy/docker/health.mjs]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    mem_limit: 512m
+    cpus: 1.5
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    labels:
+      org.yunxun.system: 云巡运维工作台
+      org.yunxun.purpose: 成员登录、共享监控与操作审计
+      org.yunxun.version: ${YUNXUN_IMAGE_TAG:?required}
+      org.yunxun.data: workbench 卷 /data
+
+  monitor:
+    image: yunxun-workbench:${YUNXUN_IMAGE_TAG:?required}
+    platform: linux/amd64
+    command: [node, --env-file-if-exists=/data/integrations.env, server/start.ts]
+    environment:
+      OPS_CONFIG: /data/integrations.json
+      OPS_PORT: "4319"
+    network_mode: service:member
+    depends_on:
+      member:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - workbench:/data
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:4319/health', {signal: AbortSignal.timeout(3000)})
+          .then(r => { if (!r.ok) process.exitCode = 1; })
+          .catch(() => { process.exitCode = 1; });
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    mem_limit: 512m
+    cpus: 1.5
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    labels:
+      org.yunxun.system: 云巡运维工作台
+      org.yunxun.purpose: 常驻监控采集、告警和通知
+      org.yunxun.version: ${YUNXUN_IMAGE_TAG:?required}
+      org.yunxun.data: workbench 卷 /data
+
+volumes:
+  workbench:

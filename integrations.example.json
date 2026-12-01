@@ -1,0 +1,92 @@
+{
+  "operator": "项目值守",
+  "workbenchOrigin": "",
+  "keyMinutes": 15,
+  "urgentMinutes": 5,
+  "projects": [
+    {
+      "id": "example",
+      "name": "示例项目",
+      "owner": "项目值守",
+      "backup": "后备值守"
+    }
+  ],
+  "contacts": {
+    "项目值守": {
+      "userId": "REPLACE_WITH_WECOM_MEMBER_ID",
+      "phone": ""
+    },
+    "后备值守": {
+      "userId": "REPLACE_WITH_BACKUP_MEMBER_ID",
+      "phone": ""
+    }
+  },
+  "readers": [],
+  "routes": [
+    {
+      "project": "example",
+      "target": "example-service",
+      "rule": "服务可用性"
+    },
+    {
+      "project": "example",
+      "target": "i-example",
+      "rule": "实例到期"
+    },
+    {
+      "project": "example",
+      "target": "i-example",
+      "rule": "CPU 使用率",
+      "cloudMetric": "cpu",
+      "threshold": {
+        "key": 85,
+        "urgent": 95,
+        "direction": "above",
+        "unit": "%"
+      }
+    },
+    {
+      "project": "example",
+      "target": "i-example",
+      "rule": "内存使用率",
+      "cloudMetric": "mem",
+      "threshold": {
+        "key": 85,
+        "urgent": 95,
+        "direction": "above",
+        "unit": "%"
+      }
+    }
+  ],
+  "ecs": [
+    {
+      "project": "example",
+      "region": "cn-hangzhou",
+      "instances": ["i-example"],
+      "cloudMonitor": true,
+      "snapshotDisks": {"i-example": ["d-example"]}
+    }
+  ],
+  "accountId": "",
+  "billingCycle": "",
+  "administrators": [],
+  "costReaders": [],
+  "auditProjects": [],
+  "roleGrants": [],
+  "handover": [],
+  "ssh": [],
+  "sshMonitors": [],
+  "imageHosts": [],
+  "probes": [],
+  "jobs": [],
+  "retentionDays": 180,
+  "riskScopes": [
+    {
+      "project": "example",
+      "target": "i-example",
+      "scopeType": "instance",
+      "owner": "",
+      "backup": ""
+    }
+  ]
+}

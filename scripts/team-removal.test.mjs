@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { isolated } from "./fixtures/team-server.mjs";
+
+test("删除错误主机和空项目：鉴权、密钥清理、在途采样、关联告警和审计",async t=>{
+  const {app,base,request,host,transport}=await isolated(t);
+  const project=(await request("/api/team/project",{name:"误建项目"})).id;
+  const id=await host(project,"错误登记"),peerHost=await host("ops","同址独立主机");
+  const snap=async(login)=>request("/api/state?mode=live&view=audit",undefined,login);
+  const profile=async(login)=>request("/api/team",undefined,login);
+  const canDelete=async(login)=>(await snap(login)).data.resources.find(r=>r.id===id).memberCanRemoveHost;
+  assert.equal(await canDelete("owner"),true);assert.equal(await canDelete("peer"),false);assert.equal(await canDelete("admin"),true);
+  assert.ok((await profile("owner")).projects.find(p=>p.id===project).canRemove);
+  const imported={id:"ecs/ops/fixture",code:"i-fixture",module:"resources",group:"ECS 主机",project:"ops",owner:"成员/owner",name:"云平台同步",fields:[],tone:"good",status:"运行中",time:1};
+  app.store.change("live",s=>s.resources.push(imported));
+  const removeHost=(id,login,status)=>request("/api/team/host/remove",{id},login,status);
+  const removeProject=(id,login,status)=>request("/api/team/project/remove",{id},login,status);
+  await removeHost(id,"anonymous",401);await removeHost(id,"peer",403);await removeHost(imported.id,"admin",404);
+  await removeProject(project,"peer",403);await removeProject(project,"owner",409);await removeProject("ops","admin",403);
+  let entered,release;
+  const enteredRead=new Promise(r=>entered=r), finishRead=new Promise(r=>release=r), sample=transport.sample.bind(transport);
+  transport.sample=async(...args)=>{entered();await finishRead;return sample(...args);};
+  const underway=request("/api/team/sample",{id},"owner",409);
+  await enteredRead;
+  await removeHost(id,"owner",200);
+  release();await underway;
+  await removeHost(id,"owner",404);
+  assert.deepEqual(app.store.liveDatabase.prepare("SELECT host_id FROM ssh_host_credentials").all().map(r=>r.host_id),[peerHost]);
+  const surviving=(await profile("owner")).hosts;
+  assert.ok(surviving.some(h=>h.id===peerHost && h.enabled));assert.ok(!surviving.some(h=>h.id===id));
+  let data=(await snap("owner")).data;
+  const closed=data.incidents.find(a=>a.target===id),active=data.incidents.find(a=>a.target===peerHost);
+  assert.equal(closed.status,"已解除");assert.match(closed.history.at(-1).title,/停止监控/);assert.ok(!closed.notices.some(n=>n.status==="排队中"));
+  assert.equal(active.status,"待接手");assert.ok(data.resources.some(r=>r.id===imported.id));
+  const oldId="ssh-team-"+randomUUID(),keyDir=join(base,"team","keys",oldId);
+  mkdirSync(keyDir,{recursive:true});writeFileSync(join(keyDir,"id"),"isolated legacy key");
+  app.store.change("live",s=>s.resources.push({...imported,id:oldId,code:oldId,group:"SSH 主机",teamHost:{publicKey:"test",address:"10.23.45.68",port:22,user:"monitor",enabled:false,verified:false,next:0,reads:0}}));
+  await removeHost(oldId,"admin",200);assert.ok(!existsSync(keyDir));
+  await removeProject(project,"admin",200);await removeProject(project,"owner",404);
+  const history=await snap("owner");data=history.data;
+  assert.equal(history.station.archivedProjectNames[project],"误建项目");assert.ok(!data.projects.some(p=>p.id===project));
+  assert.ok(data.incidents.some(a=>a.id===closed.id && !a.canOperate));
+  assert.ok(data.resources.some(r=>r.module==="audit" && r.name==="删除 SSH 主机" && r.status==="成功"));
+  assert.ok(!(await profile("owner")).projects.some(p=>p.id===project));
+  const replacement=await request("/api/team/project",{name:"误建项目"});
+  assert.equal(replacement.created,true);assert.notEqual(replacement.id,project);
+});
+
+test("移除单个云监控地域：授权、并发同步、失效确认、最后一个地域和重新接入",async t=>{
+  const account="123456789012",cloud=async(raw,init)=>{
+    if (init.headers["x-acs-action"]==="GetCallerIdentity") return Response.json({AccountId:account});
+    assert.equal(init.headers["x-acs-action"],"DescribeInstances");
+    if (waitInventory) {entered();await waitInventory;}
+    return Response.json({Instances:{Instance:[]}});
+  };
+  let waitInventory,entered,release;
+  const {app,request}=await isolated(t,cloud),api="/api/team/sources";
+  const register=(region,login)=>request(api,{name:"验收云账号",accessKeyId:"test-id",accessKeySecret:"fixture-only",region},login,201);
+  const region1="cn-hangzhou",region2="cn-shanghai";
+  await register(region1,"owner");await register(region2,"peer");
+  const list=async(login)=>(await request(api,undefined,login)).sources.find(s=>s.id===account);
+  const revision=async(region,login)=>(await list(login)).regions.find(r=>r.region===region).removalRevision;
+  const remove=(region,rev,login,status)=>request(api+"/remove",{id:account,region,revision:rev},login,status);
+  const first=await revision(region1,"owner");
+  assert.ok(first);assert.equal(await revision(region1,"peer"),undefined);
+  await remove(region1,first,"peer",403);
+  const started=new Promise(r=>entered=r);waitInventory=new Promise(r=>release=r);
+  const rotate=register(region1,"owner");await started;
+  await remove(region1,first,"owner",409);release();await rotate;waitInventory=undefined;
+  await remove(region1,first,"owner",409);
+  await remove(region1,await revision(region1,"admin"),"admin",200);
+  assert.deepEqual((await list("owner")).regions.map(r=>r.region),[region2]);
+  await remove(region1,first,"owner",404);
+  await remove(region2,await revision(region2,"peer"),"peer",200);
+  assert.equal(await list("peer"),undefined);
+  assert.equal(app.members.db.prepare("SELECT count(*) n FROM cloud_regions").get().n,0);
+  await request("/api/state?mode=live&source="+account,undefined,"owner",404);
+  await register(region1,"peer");
+  assert.ok(await revision(region1,"peer"));await remove(region1,first,"owner",403);
+  assert.ok((await request("/api/state?mode=live&view=audit",undefined,"admin")).data.resources.some(r=>r.name==="移除阿里云监控地域" && r.status==="成功"));
+});

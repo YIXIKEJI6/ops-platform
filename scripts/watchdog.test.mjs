@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { emptyWorkspace } from "../src/domain/model.ts";
+import { currentWatch } from "../server/watchdog.ts";
+import { workstationHealth } from "../server/watch-health.ts";
+import { verifyIndependentChannel } from "../server/lab/watch-channel.mjs";
+
+const config = { projects: [{ id: "qa", personal: true }], notificationChannels: { key: ["企业微信"], urgent: ["企业微信"] } };
+const now = 1800000000000;
+test("健康入口区分调度、企微准入、通知队列及历史回执", () => {
+  const data = emptyWorkspace(now);
+  const personal = { at: now, ready: false, providerCode: 60020 };
+  const result = () => workstationHealth(data, config, now - 1, personal, now);
+  assert.deepEqual([result().active, result().deliveryIssue, result().channelIssue, result().ready], [true, false, true, false]);
+  personal.ready = true;
+  assert.equal(result().ready, true);
+  personal.at = now - 400000;
+  assert.equal(result().personalChannel, "unknown");
+  assert.equal(result().ready, false);
+  personal.at = now;
+  const a = { project: "qa", level: "关键", status: "处理中", notices: [] };
+  data.incidents.push(a);
+  const notice = (status, at, channel = "企业微信") => ({ person: "本人", channel, status, at });
+  a.notices.push(notice("接口受理", now - 10), notice("失败", now - 5));
+  assert.equal(result().deliveryIssue, true);
+  a.notices.push(notice("已送达", now - 1), notice("失败", now, "语音电话"));
+  assert.equal(result().deliveryIssue, false);
+  a.notices = [notice("排队中", now - 300001)];
+  assert.equal(result().deliveryIssue, true);
+  a.status = "已恢复";
+  assert.equal(result().deliveryIssue, false);
+  assert.equal(workstationHealth(data, config, now + 1000, personal, now).active, false);
+});
+test("无独立进程新记录时停止显示正常；兼容既有值守文件", () => {
+  const historical = { at: now - 100000, status: "正常", reason: "本次检查通过", fallback: "尚无告警" };
+  assert.equal(currentWatch(historical, now).status, "失联");
+  assert.equal(currentWatch({ ...historical, at: now }, now).status, "正常");
+  assert.equal(currentWatch({ ...historical, at: now + 5000 }, now).status, "失联");
+  assert.equal(currentWatch(null), null);
+});
+test("独立进程在无待发消息时发现企微阻断、分别告警并跨重启去重", verifyIndependentChannel);

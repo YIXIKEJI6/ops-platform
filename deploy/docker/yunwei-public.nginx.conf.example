@@ -1,0 +1,33 @@
+# 在已授权的 HTTPS 网关独立加载本域名。证书和网关密钥保存在受保护的配置目录。
+# 按实际部署替换示例域名、上游地址、证书路径和公网端口。
+map $uri $yunxun_scan_client {
+    default "";
+    ~^/api/team/wecom/qr/ $binary_remote_addr;
+}
+limit_req_zone $yunxun_scan_client zone=yunxun_scan:1m rate=12r/m;
+log_format yunxun_public '$remote_addr [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent';
+
+server {
+    listen 443 ssl;
+    server_name ops.example.org;
+    ssl_certificate /etc/nginx/tls/yunwei/fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/yunwei/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 16k;
+    access_log /var/log/nginx/yunwei-access.log yunxun_public;
+
+    location / {
+        limit_req zone=yunxun_scan burst=6 nodelay;
+        limit_req_status 429;
+        proxy_pass https://192.0.2.20:8443;
+        proxy_ssl_server_name on;
+        proxy_ssl_name ops.example.org;
+        proxy_ssl_trusted_certificate /etc/nginx/tls/yunwei/upstream-ca.crt;
+        proxy_ssl_verify on;
+        proxy_set_header Host ops.example.org:10443;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For "";
+        # 文件中使用 proxy_set_header X-Yunxun-Gateway-Key "实际的网关密钥";
+        include /etc/nginx/secrets/yunxun-gateway-key.conf;
+    }
+}

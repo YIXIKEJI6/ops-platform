@@ -30,7 +30,7 @@ export async function verifyWecomActions() {
     const latest = async () => (await app.state()).incidents.find((a) => a.project === route.project);
     const sentCard = (id, type) => waitFor(() => f.messages.findLast((m) =>
       m.b.touser === "qa-owner" && m.b.template_card?.card_type === type &&
-      m.b.template_card.main_title.desc.includes(" · " + id + " · "))?.b.template_card, type, 24000);
+      m.b.template_card.main_title.desc.split(/[^\w-]+/).includes(id))?.b.template_card, type, 24000);
     const call = async (input, expected = 200) => {
       const {url, req} = await fixtureWecomRequest(app.origin, env, input);
       const send = async () => {
@@ -51,7 +51,9 @@ export async function verifyWecomActions() {
     const first = await waitFor(latest, "新告警");
     const id = first.id;
     const read = await sentCard(id, "text_notice");
-    assert.match(read.sub_title_text, /建议.*上游[\s\S]*1\. [\s\S]*2\. /);
+    assert.match(read.main_title.title, /企微回环验证.*503/);
+    assert.match(read.sub_title_text, /建议.*上游/);
+    assert.match(read.sub_title_text, /复测同一入口/);
     assert.match(read.sub_title_text, /回调待接通/);
     assert.equal(read.button_list, undefined);
     const closed = await waitFor(async () => (await app.state()).incidents.find((a) => a.project === "webclose"), "工作台待关闭原单");
@@ -72,8 +74,8 @@ export async function verifyWecomActions() {
     await call({member: "qa-colleague", text: "我的告警"});
     const peerList = await waitFor(() => f.messages.slice(fresh).find((m) =>
       m.b.touser === "qa-colleague" && m.b.text?.content.includes("我的活动告警"))?.b.text.content, "同事本人的独立清单", 24000);
-    assert.match(peerList, /private-entry/);
-    assert(!peerList.includes(" · entry · "));
+    assert.match(peerList, /separate/);
+    assert(!peerList.includes(id + " · "));
     await app.act("sendIncidentCard", {id, revision: first.guide.revision});
     const card = await sentCard(id, "button_interaction");
     assert(card.button_list.some((b) => b.key === "claim"));
@@ -86,7 +88,7 @@ export async function verifyWecomActions() {
     await ask("方案 " + id, id, /HTTP 503[\s\S]*复测 /);
     await app.act("sendIncidentCard", {id, revision: (await latest()).guide.revision});
     const checkedCard = await waitFor(() => f.messages.map((m) => m.b.template_card).find((c) =>
-      c?.main_title.desc.includes(" · " + id + " · ") && c.button_list?.some((b) => b.key === "recheck")), "可复测卡", 24000);
+      c?.main_title.desc.split(/[^\w-]+/).includes(id) && c.button_list?.some((b) => b.key === "recheck")), "可复测卡", 24000);
     Object.assign(f.cardProbe, {status: 200, ready: true});
     const before = f.messages.length;
     const replay = await call({task: checkedCard.task_id, key: "recheck"});

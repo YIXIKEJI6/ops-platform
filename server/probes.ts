@@ -212,6 +212,7 @@ export async function probe(
           eventId: randomUUID(),
           title: p.target + " · " + p.rule,
           probeKey: probeIdentity(p),
+          serviceProbe: true,
           certificateFingerprint: x.tls?.leaf?.fingerprint,
           level: p.level,
           status: x.unknown ? "待核实" : x.ok ? "恢复" : "异常",

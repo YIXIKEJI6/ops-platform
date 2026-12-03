@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { InventoryRead, Resource, Workspace } from "../src/domain/model.ts";
+import { observedCertificateValidity } from "../src/domain/certificate-scope.ts";
 import { domainName } from "./domain-inventory.ts";
 import { DockerInventoryValidation, storeDocker, validateDocker, type DockerReceipt } from "./ssh-docker-inventory.ts";
 
@@ -50,7 +51,7 @@ function section(raw: unknown): Section {
   const v = object(raw);
   const issue = typeof v.issue === "string" ? v.issue : undefined;
   if (v.state === "ok") return {state:"ok",data:v.data,partial:v.partial===true,issue};
-  return {state:v.state === "not-found" ? "not-found" : "unavailable",issue};
+  return {state:v.state === "not-found" ? "not-found" : "unavailable",partial:v.partial===true,issue};
 }
 
 function sitesFrom(raw: unknown) {
@@ -83,9 +84,8 @@ function storeSites(s: Workspace, common: Common, host: Resource, sites: Site[],
         ["采集来源","SSH · "+site.source],["最近成功读取",clock(at)]]});
     for (const cert of site.certs) {
       const id = idFor(host,"certificate",[site.domain,site.source,cert.fingerprint]);
-      const expired = cert.expires <= at, due = cert.expires-at <= 30*86400000;
       records.set(id,{...common,id,module:"domains",group:"证书续期",code:site.domain,name:site.domain,
-        status:expired ? "已过期" : due ? "即将到期" : "有效",tone:expired ? "bad" : due ? "warn" : "good",
+        ...observedCertificateValidity(cert.expires,at),
         fields:[["绑定目标",target],["来源主机",host.code],["到期时间（北京时间）",date(cert.expires)],["证书 SHA-256",cert.fingerprint],
           ["采集来源","SSH · "+site.source+" 配置证书"],["最近成功读取",clock(at)]]});
     }
@@ -178,7 +178,10 @@ export function recordTeamInventory(s: Workspace, host: Resource, raw: unknown, 
         ["最近尝试",clock(at)],["采集来源","SSH 定时只读扫描"]]});
   }
   let siteCounts = "";
-  if (sites.state==="ok") {
+  if (sites.state==="not-found") {
+    if (sites.partial || sites.issue) sites.state="unavailable";
+    else storeSites(s,common,host,[]);
+  } else if (sites.state==="ok") {
     try {
       const {rows,partial} = sitesFrom(sites.data);
       if (partial) { sites.partial = true; sites.issue ??= "invalid"; }

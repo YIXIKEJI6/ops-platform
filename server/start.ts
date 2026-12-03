@@ -38,7 +38,7 @@ import {
   voiceReceipt,
 } from "./channels.ts";
 import { memberFingerprint, recipientConfig, wecomPreview } from "./wecom-plan.ts";
-import { closureText, personalAlerts, queueClosureReceipt, validClosure, wecomParticipant } from "./wecom-inbox.ts";
+import { closureText, personalAlerts, projectedPersonalAlerts, queueClosureReceipt, validClosure, wecomParticipant } from "./wecom-inbox.ts";
 import { drainWecomWork } from "./wecom-actions.ts";
 import { recheckIncident } from "./incident-recheck.ts";
 import { collectInventory, inventoryReady, storeInventory } from "./aliyun.ts";
@@ -82,6 +82,7 @@ import { checkTaskReceipt, projectTaskReceipts, receiptFinished, receiptPlans } 
 import { withLocalTask, type ReadControl } from "./local-task.ts";
 import { probe } from "./probes.ts";
 import { inWindow, jobKey, reconcileExecutions, runJob } from "./operations.ts";
+import { certificateRenewalState, projectCertificateRenewals } from "./team-certificates.ts";
 import {
   applyAuditPolicy,
   auditCutoff,
@@ -120,12 +121,6 @@ const base = resolve(process.env.OPS_STATE_DIR ?? ".local"),
   web = resolve("out");
 let origin = "http://127.0.0.1:" + port;
 const training = process.env.OPS_TRAINING_ONLY === "1";
-const trainingGuides = new Map([
-  ["/guide.html", "安装使用手册.md"],
-  ["/guide.md", "安装使用手册.md"],
-  ["/features.html", "功能与闭环清单.md"],
-  ["/features.md", "功能与闭环清单.md"],
-]);
 const trainingActions = new Set(["inspect", "signal", "claim", "reviewIncident", "closeIncident", "simulateHealthy", "verify",
   "resumeIncidentAlerts", "policy", "resource", "request", "reviewRun", "recordRead", "riskScope", "reset"]);
 const config = readConfig(),
@@ -201,9 +196,8 @@ function snapshot(mode: Mode): Snapshot {
   const personalWecom = personalStatus();
   const handling = mode === "live" ? handlingState(data.wecomCallbackProof) : undefined;
   delete data.wecomCallbackProof;
-  delete data.certificateAutoRenew;
-  delete data.certificateRenewalRequests;
   if (mode === "live") {
+    const certificates = certificateRenewalState(data);
     const inboxAt = Date.now(), inbox = personalAlerts(data, config, config.operator, inboxAt);
     data.policy ??= {
       key: config.keyMinutes,
@@ -214,6 +208,7 @@ function snapshot(mode: Mode): Snapshot {
     projectDockerServices(data, config, Date.now());
     projectTaskReceipts(data, config, (r) => !!authority(data, config, config.operator, r.project, r.code, "operate"));
     visibleData(data, config);
+    projectCertificateRenewals(data,[],certificates,config,()=>false);
     attachIncidentGuides(data, config);
     for (const incident of data.incidents) {
       if (isActiveIncident(incident) && incident.canOperate && [incident.owner, incident.backup].includes(config.operator) &&
@@ -242,6 +237,9 @@ function snapshot(mode: Mode): Snapshot {
     attachIncidentLocations(data, demoRiskConfig, () => true);
     attachIncidentGuides(data, demoRiskConfig);
   }
+  delete data.certificateAutoRenew;
+  delete data.certificateRenewalRequests;
+  delete data.certificateRenewalResults;
   let watch: Snapshot["station"]["watch"] = null;
   if (mode === "live" && (config.administrators?.includes(config.operator) || data.projects.length)) {
     try {
@@ -681,7 +679,7 @@ async function tick() {
               ...visible,
               guide: incidentGuide(visible, reader, view.resources),
             };
-            const listAt = Date.now(), rows = personalAlerts(s, config, n.person, listAt);
+            const listAt = Date.now(), rows = projectedPersonalAlerts(s, config, n.person, listAt, view);
             inbox = {activeCount: rows.length};
             if (n.stage === "关闭回执") inbox.closureText = closureText(visible, reader, rows, listAt, replyVerified);
           }
@@ -701,7 +699,8 @@ async function tick() {
           if (current.blocked || current.userid!==claimed.recipient?.userid) return false;
           const view = store.load("live");
           visibleData(view, recipientConfig(claimed.dispatchConfig, claimed.n.person));
-          return JSON.stringify(view.incidents.find(i=>i.id===incidentId)?.location)===JSON.stringify(claimed.a.location);
+          const fresh = view.incidents.find(i => i.id === incidentId);
+          return !!fresh && JSON.stringify(fresh.location) === JSON.stringify(claimed.a.location);
         } : undefined;
         const { trustBlock, ...result } = await sendNotice(claimed.a, claimed.n, claimed.dispatchConfig, fetch, claimed.replyVerified, claimed.inbox, bot?.push,allowed);
         if (trustBlock) {
@@ -1637,15 +1636,11 @@ const server = createServer(async (req, res) => {
     }
     if (!["GET", "HEAD"].includes(req.method ?? "") || path.startsWith("/api/"))
       throw new Problem("入口不存在。", 404);
-    const staticPath = resolve(
+    const target = resolve(
       web,
       "." + decodeURIComponent(path === "/" ? "/index.html" : path),
     );
-    if (!staticPath.startsWith(web + sep)) throw new Problem("路径无效。", 404);
-    const trainingGuide = training ? trainingGuides.get(path) : undefined;
-    const target = trainingGuide && !existsSync(staticPath)
-      ? resolve("training/yunxun-internal-test", trainingGuide)
-      : staticPath;
+    if (!target.startsWith(web + sep)) throw new Problem("路径无效。", 404);
     let file;
     try {
       if (!(await stat(target)).isFile()) throw Error();

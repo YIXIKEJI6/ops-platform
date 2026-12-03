@@ -13,16 +13,19 @@ import { Button } from "@/components/base/buttons/button";
 import { Switch } from "@/components/base/switch/switch";
 import { Counter } from "@/components/base/badges/counter";
 import { SearchField } from "@/components/base/search-field/search-field";
+import { allCertificateStatuses, certificateExpiryField, certificateRecordMatches } from "@/domain/certificate-scope";
 import { isActiveIncident, type Module, type Resource, type Snapshot } from "@/domain/model";
+import { incidentSearchRecord } from "@/domain/incident-search";
 import { dockerHost, recordTabs } from "@/domain/project-scope";
 import { HandoverFiles, HostInventory } from "./project-resources";
 import { ListRefresh } from "./list-refresh";
 import { serviceCoverage } from "@/domain/verification-evidence";
-import { certificateExpiry, dateTime, type IncidentEntry, type Navigate, type Send } from "./catalog";
+import { dateTime, type IncidentEntry, type Navigate, type Send } from "./catalog";
 import { runRecord } from "./run-record";
 import { AlertTable } from "./overview";
 import { billingIncident } from "@/domain/monitoring";
 import { ConnectionGuide, setupGroup } from "./connection-guide";
+import { CertificateBatchControl, certificateInventoryRow } from "./certificate-controls";
 import { WatchPanel } from "./watch-panel";
 import {
   EmptyState,
@@ -52,6 +55,7 @@ export function Alerts({
     [query, setQuery] = useState("");
   const projectNames = new Map(Object.entries(snapshot.station.archivedProjectNames ?? {}));
   for (const { id, name } of snapshot.data.projects) projectNames.set(id, name);
+  const term = query.trim().toLowerCase();
   const rows = snapshot.data.incidents
     .filter(
       (a) =>
@@ -60,12 +64,13 @@ export function Alerts({
         (tab === "全部告警" ||
           (tab === "活动告警" ? isActiveIncident(a) : a.status === tab)) &&
         (level === "全部级别" || a.level === level) &&
-        [a.title, a.id, a.target, projectNames.get(a.project), a.owner, a.assignee, a.review?.outcome, a.review?.actor, a.review?.note,
+        (!term || incidentSearchRecord(a, projectNames.get(a.project)).text.includes(term) ||
+          [a.owner, a.assignee, a.review?.outcome, a.review?.actor, a.review?.note,
           ...Object.values(a.displayNames ?? {}),
           a.review?.mute && "手动关闭"]
           .join(" ")
           .toLowerCase()
-          .includes(query.trim().toLowerCase()),
+          .includes(term)),
     )
     .sort(
       (a, b) =>
@@ -87,8 +92,8 @@ export function Alerts({
         />
         <div className="tools">
           <SearchField
-            aria-label="搜索告警、项目或责任人"
-            placeholder="搜索告警、项目或责任人"
+            aria-label="搜索告警、项目、主机、域名或责任人"
+            placeholder="搜索告警、项目、主机或域名"
             value={query}
             onChange={setQuery}
           />
@@ -215,6 +220,7 @@ export function Records({
   const liveDomains = view === "domains" && snapshot.mode === "live";
   const liveBackups = view === "backups" && snapshot.mode === "live";
   const certificates = active === "证书续期";
+  const liveCertificates = liveDomains && certificates;
   const dockerHosts = liveContainers || liveHostScans
     ? s.resources.filter(host => match(host.project) && (dockerHost(host) || !!host.sshInventory))
     : [];
@@ -233,8 +239,10 @@ export function Records({
   const unknownInventory =
     emptyImageSource && (active === "主机扫描" || !completeScan);
   const statuses = [...new Set(source.map((r) => r.status))],
-    filter = statuses.includes(status) ? status : "全部状态";
-  const rows = source.filter(
+    filter = certificates || statuses.includes(status) ? status : "全部状态";
+  if (certificates && filter !== allCertificateStatuses && !statuses.includes(filter)) statuses.push(filter);
+  const certificateFilter = {project,query,status:filter};
+  const rows = certificates ? source.filter(row => certificateRecordMatches(row,certificateFilter)) : source.filter(
     (r) =>
       (filter === "全部状态" || r.status === filter) &&
       [r.name, r.code, r.owner, r.status, run ? nameOf(r.project) : "", ...r.fields.map(([, v]) => v)]
@@ -242,6 +250,8 @@ export function Records({
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
   );
+  if (liveCertificates) rows.sort((a,b) =>
+    Number(!!b.certificateRenewal?.registration) - Number(!!a.certificateRenewal?.registration));
   if (liveServices) {
     const priority = (r: Resource) => r.status === "异常" || r.status === "未运行" ? 0 : r.status === "正常" ? 2 : 1;
     rows.sort((a, b) => priority(a) - priority(b) || a.name.localeCompare(b.name));
@@ -274,7 +284,9 @@ export function Records({
         : active === "镜像清单"
           ? "镜像 / 版本"
           : "名称 / 对象";
-  const headings = liveHostScans
+  const headings = liveCertificates
+    ? ["域名 / 来源", "证书有效期", certificateExpiryField, "续签接入", ...(!project ? ["所属项目"] : []), "最近记录（北京时间）", "操作"]
+    : liveHostScans
     ? ["主机", "所属项目", "扫描状态", "Docker 版本", "本次覆盖", "最近成功采样", "操作"]
     : liveBackups
     ? ["备份对象", "最近恢复点", "核验状态", ...(!project ? ["所属项目"] : []), "最近记录"]
@@ -283,9 +295,9 @@ export function Records({
     : liveDomains
     ? [
         "域名 / 来源",
-        certificates ? "证书状态" : "绑定状态",
-        certificates ? "到期时间（北京时间） / 处置" : "绑定目标",
-        ...(!certificates ? ["证书状态"] : []),
+        "绑定状态",
+        "绑定目标",
+        "证书状态",
         ...(!project ? ["所属项目"] : []),
         "最近记录",
       ]
@@ -307,6 +319,7 @@ export function Records({
   const records = rows
     .slice(current * limit, (current + 1) * limit)
     .map((r) => {
+      if (liveCertificates) return certificateInventoryRow(r,nameOf(r.project),!project,open,send,busy);
       if (liveHostScans) {
         const host = dockerHosts.find((item) => item.project === r.project && item.code === r.code);
         return hostScanRecord(r, nameOf(r.project), host, open);
@@ -339,29 +352,11 @@ export function Records({
         ? [
             <div className="row-identity">
               <span className="record-name">{r.name}</span>
-              <small className="record-sub">
-                {field(r, "采集来源") || field(r, "配置来源") || r.code}
-              </small>
+              <small className="record-sub">{field(r, "采集来源") || field(r, "配置来源") || r.code}</small>
             </div>,
-            <div className="row-identity">
-              <Status tone={r.tone} dot>{r.status}</Status>
-              {r.certificateRenewal && <small className="record-sub">
-                {r.certificateRenewal.enabled && r.certificateRenewal.connected ? "自动续签 · " : ""}{r.certificateRenewal.status}
-              </small>}
-            </div>,
-            <div className="row-identity">
-              <span>
-              {(certificates
-                ? r.certificateRenewal?.expiresAt ? certificateExpiry(r.certificateRenewal.expiresAt)
-                  : field(r, "到期时间（北京时间）") || field(r, "当前处置")
-                : field(r, "目标绑定") || field(r, "域名")) ||
-                field(r, "核验依据") ||
-                "待核实"}
-              </span>
-              {r.certificateRenewal?.canRenew && <Button size="small" variant="secondary" disabled={busy}
-                aria-label={"一键续签 "+r.name} onClick={()=>void send("certificateRenewNow",{id:r.id,project:r.project})}>一键续签</Button>}
-            </div>,
-            ...(!certificates ? [field(r, "证书状态") || "—"] : []),
+            <div className="row-identity"><Status tone={r.tone} dot>{r.status}</Status></div>,
+            <div className="row-identity"><span>{field(r,"目标绑定") || field(r,"域名") || field(r,"核验依据") || "待核实"}</span></div>,
+            field(r, "证书状态") || "—",
             ...(!project ? [nameOf(r.project)] : []),
             <span className="mono muted">{dateTime(r.time)}</span>,
           ]
@@ -393,11 +388,21 @@ export function Records({
           ],
       };
     });
+  const recordSearch = <SearchField
+    aria-label={searchLabel}
+    placeholder={searchLabel}
+    className={liveCertificates ? "certificate-search" : liveContainers || liveHostScans ? "inventory-search" : undefined}
+    value={query}
+    onChange={v=>{setQuery(certificates ? v.slice(0,240) : v);setPage(0);}}
+  />;
+  const recordStatus = <SelectControl label="记录状态" value={filter}
+    onChange={v=>{setStatus(v);setPage(0);}}
+    options={["全部状态", ...statuses].map(t=>({value:t,label:t}))}/>;
   return (
-    <section className="panel records-panel">
+    <section className={liveCertificates ? "panel records-panel certificate-records-panel" : "panel records-panel"}>
       {tabs}
       {view==="resources" && <HandoverFiles snapshot={snapshot} project={project} expanded={group==="项目交接"} open={open}/>}
-      <div className="list-toolbar">
+      <div className={liveCertificates ? "list-toolbar certificate-toolbar" : "list-toolbar"}>
         <div className="panel-heading">
           <h2>{active==="项目服务" ? "服务监控" : active}</h2>
           {!unknownInventory && <Counter>{rows.length}</Counter>}
@@ -411,7 +416,14 @@ export function Records({
           >
             {canReviewScan ? "查看主机扫描" : "查看接入清单"}
           </Button>
-        </div>) : (
+        </div>) : liveCertificates ? (
+          <div className="certificate-toolbar-tools">
+            <div className="certificate-filters">{recordSearch}{recordStatus}</div>
+            {snapshot.station.team && <div className="certificate-batch-actions"><CertificateBatchControl
+              rows={rows} filter={certificateFilter} recent={snapshot.station.recentCertificateBatches ?? []}
+              nameOf={nameOf} send={send} open={open} busy={busy}/></div>}
+          </div>
+        ) : (
           <div className={liveServices || liveBackups || liveContainers || liveHostScans ? "tools record-filters" : "tools"}>
             {active === "镜像清单" &&
               (!sshImages ||
@@ -428,28 +440,7 @@ export function Records({
                   )}
                 />
               )}
-            <SearchField
-              aria-label={searchLabel}
-              placeholder={searchLabel}
-              className={liveContainers || liveHostScans ? "inventory-search" : undefined}
-              value={query}
-              onChange={(v) => {
-                setQuery(v);
-                setPage(0);
-              }}
-            />
-            <SelectControl
-              label="记录状态"
-              value={filter}
-              onChange={(v) => {
-                setStatus(v);
-                setPage(0);
-              }}
-              options={["全部状态", ...statuses].map((t) => ({
-                value: t,
-                label: t,
-              }))}
-            />
+            {recordSearch}{recordStatus}
           </div>
         )}
       </div>
@@ -458,7 +449,9 @@ export function Records({
         <RecordTable
           label={active}
           className={
-            liveHostScans
+            liveCertificates
+              ? "certificate-inventory-table"
+              : liveHostScans
               ? "host-scan-table"
               : dockerRows
               ? "docker-table"
@@ -470,6 +463,8 @@ export function Records({
                 : undefined
           }
           headings={headings}
+          columnClasses={liveCertificates ? ["certificate-name-col", "certificate-validity-col", "certificate-expiry-col",
+            "certificate-channel-col", ...(!project ? ["certificate-project-col"] : []), "certificate-recent-col", "certificate-action-col"] : undefined}
           rows={records}
           open={open}
         />

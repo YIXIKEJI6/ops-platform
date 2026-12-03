@@ -60,6 +60,46 @@ export function checkNewHost(s:Workspace, project:Project, host:Endpoint) {
   if (related.some(r => r.status !== "已暂停" && r.teamHost!.address === host.address && r.teamHost!.port === host.port))
     throw new Problem("这个项目已登记该主机和端口，请在团队主机中维护原记录。", 409);
 }
+export function requireUniqueEnabledHost(state: Workspace, row: Resource) {
+  const host = row.teamHost!;
+  if (state.resources.some(peer => peer.id !== row.id && peer.project === row.project &&
+      peer.teamHost?.enabled && peer.teamHost.address === host.address && peer.teamHost.port === host.port))
+    throw new Problem("同一主机已有启用的采集登记，请先暂停另一份登记。",409);
+}
+
+export function reconcileHostRegistrations(store: Store) {
+  function duplicates(state: Workspace) {
+    const held = new Map<string,Resource>();
+    const extras: {row: Resource; keeper: Resource}[] = [];
+    // 新登记排在旧登记前面。相同端点优先保留最近成功读到的已验证登记。
+    const hosts = state.resources.filter(r=>r.teamHost?.enabled)
+      .sort((a,b)=>Number(b.teamHost!.verified)-Number(a.teamHost!.verified) ||
+        (b.teamHost!.lastRead ?? 0)-(a.teamHost!.lastRead ?? 0));
+    for (const row of hosts) {
+      const host = row.teamHost!;
+      const key = JSON.stringify([row.project,host.address,host.port]);
+      const keeper = held.get(key);
+      if (keeper) extras.push({row,keeper});
+      else held.set(key,row);
+    }
+    return extras;
+  }
+  if (!duplicates(store.load("live")).length) return;
+  store.change("live",state=>{
+    for (const {row,keeper} of duplicates(state)) {
+      const host = row.teamHost!;
+      host.enabled = false;
+      host.generation = (host.generation ?? 0)+1;
+      host.planRevision = randomUUID();
+      row.status = "已暂停";
+      row.tone = "muted";
+      row.time = Date.now();
+      audit(state,row.project,"暂停重复的 SSH 采集登记",row.id,"成员工作台",
+        "同一端点保留采集登记 "+keeper.name+"（"+keeper.id+"）。","采集登记核对");
+    }
+  });
+}
+
 export function addTeamHost(s:Workspace,project:Project,actor:string,prepared:{id:string;name:string;host:TeamHost}) {
   const {id,name,host}=prepared;
   checkNewHost(s,project,host);
@@ -148,51 +188,65 @@ export function recordTeamSample(s: Workspace, p: Project, r: Resource, sample: 
   }
   h.next = at + (h.intervalSeconds ?? 120)*1000;
 }
+type CollectionRequest = "inspection" | ((state: Workspace, row: Resource) => void);
+type CollectionResult = {summary: string; detail: string};
+
 export function teamCollector(dir: string, store: Store, projects: () => Project[], vault:PasswordHosts) {
-  const busy = new Set<string>();
-  return async (id: string, manual?: (s: Workspace, r: Resource) => void) => {
-    if (busy.has(id)) throw new Problem("该主机正在采集。", 409);
-    if (busy.size >= 4) throw new Problem("采集队列已满，请稍后重试。", 429);
+  const running = new Map<string,Promise<CollectionResult>>();
+  return async (id: string, request?: CollectionRequest) => {
+    const manual = typeof request === "function" ? request : undefined;
     const s = store.load("live"), r = s.resources.find(r => r.id === id && r.teamHost);
     if (!r) throw new Problem("没有找到主机登记。",404);
+    const h = r.teamHost!;
     const project = projects().find(p => p.id === r.project);
-    if (!project) throw new Problem("项目已移除。", 409);
+    if (!project) throw new Problem("项目已移除。",409);
     if (manual) {
       manual(s,r);
-      if (r.teamHost!.issue && ["identity","password","storage"].includes(r.teamHost!.issue!)) throw new SshFailure(r.teamHost!.issue!);
+      if (h.issue && ["identity","password","storage"].includes(h.issue)) throw new SshFailure(h.issue);
+    } else if (!h.enabled || (request === "inspection" ? !h.verified : h.next > Date.now())) return;
+    requireUniqueEnabledHost(s,r);
+    const pending = running.get(id);
+    if (pending) {
+      if (manual) throw new Problem("该主机正在采集。",409);
+      return pending;
     }
-    else if (!r.teamHost!.enabled || r.teamHost!.next > Date.now()) return;
-    busy.add(id);
-    try {
+    if (running.size >= 4) throw new Problem("采集队列已满，请稍后重试。",429);
+
+    const attempt = async (): Promise<CollectionResult> => {
       let sample: Reading | null = null;
-      let failure:SshFailure|undefined;
+      let failure: SshFailure | undefined;
       try { sample = await readHost(dir,r,vault); }
       catch (error) { if (error instanceof SshFailure) failure=error; }
-      const summary = store.change("live", state => {
+      const receipt = store.change("live",state=>{
         const row = state.resources.find(x => x.id === id && x.teamHost);
-        if (!row || row.teamHost!.generation !== r.teamHost!.generation || (!manual && !row.teamHost!.enabled))
+        if (!row || row.teamHost!.generation !== h.generation || (!manual && !row.teamHost!.enabled))
           throw new Problem("主机登记在采集期间发生变化。",409);
-        if (manual) manual(state, row);
-        if (sample && state.resources.some(peer => peer.id !== row.id && peer.project === row.project &&
-            peer.teamHost?.enabled && peer.teamHost.address === row.teamHost!.address && peer.teamHost.port === row.teamHost!.port))
-          throw new Problem("同一主机已有启用的采集登记。",409);
-        const at=Date.now(), planned=row.teamHost!.next || at;
+        if (manual) manual(state,row);
+        requireUniqueEnabledHost(state,row);
+        const at = Date.now(), planned = row.teamHost!.next;
+        const nativeDue = !manual && planned <= at;
         recordTeamSample(state,project,row,sample,at,failure);
+        if (request === "inspection" && !nativeDue) row.teamHost!.next = planned;
         const summary = sample ? teamInventorySummary(row) : "";
-        if (!manual) {
-          const point=row.sshSnapshot?.samples.at(-1);
-          const inventory=row.sshInventory;
-          const incomplete=inventory && (inventory.sitesPartial || [inventory.docker,inventory.sites,inventory.backups].includes("unavailable"));
+        const detail = sample ? "本次已通过 SSH 取得新读数。CPU "+sample.cpu+"%，系统盘 "+
+          (100*sample.rootDiskUsedKiB/sample.rootDiskKiB).toFixed(1)+"%，运行 "+sample.uptimeSeconds+" 秒。"+summary :
+          failure?.message ?? row.status;
+        if (nativeDue) {
+          const inventory = row.sshInventory;
+          const incomplete = inventory && (inventory.sitesPartial || [inventory.docker,inventory.sites,inventory.backups].includes("unavailable"));
           state.runs.unshift({id:"TEAM-SCH-"+randomUUID(),inspectionPlan:"HOST-PLAN-"+row.id,project:row.project,
-            target:row.id,name:"云端 SSH 主机采集",planned,at,result:sample?(incomplete?"异常":"成功"):"失败",
-            detail:sample && point ? "已取得最新 SSH 读数，CPU "+point.cpu+"%，系统盘 "+point.disk+"%。"+summary : failure?.message ?? row.status});
+            target:row.id,name:"云端 SSH 主机采集",planned:planned || at,at,result:sample?(incomplete?"异常":"成功"):"失败",detail});
           state.runs=state.runs.slice(0,600);
         }
-        return summary;
+        return {summary,detail};
       });
       if (failure) throw failure;
-      if (!sample) throw new Problem("未取得有效 SSH 读数。请核对已安装的本机专用公钥、目标主机公钥、用户名和端口。", 422);
-      return summary;
-    } finally { busy.delete(id); }
+      if (!sample) throw new Problem("未取得有效 SSH 读数。请核对已安装的本机专用公钥、目标主机公钥、用户名和端口。",422);
+      return receipt;
+    };
+    const pendingRead = attempt();
+    running.set(id,pendingRead);
+    try { return await pendingRead; }
+    finally { running.delete(id); }
   };
 }

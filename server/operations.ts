@@ -6,6 +6,7 @@ import { isIP, isIPv4 } from "node:net";
 import { isAbsolute, normalize } from "node:path";
 import { isActiveIncident } from "../src/domain/model.ts";
 import type {
+  CertificateRunStep,
   Resource,
   RunningTask,
   TaskPermission,
@@ -178,19 +179,26 @@ export function decide(j: Job, f: Facts, now: number, manual: boolean): Plan {
         detail: "已核对当前有效绑定清单为空。",
       };
     const expected = fingerprint(f.expected);
+    const member = j.managedBy === "member";
+    const renewDays = certificateRenewalDays(j);
     const matched = (b: Facts) => !!expected && fingerprint(b.observed)===expected &&
-      (j.managedBy!=="member" || b.verified===true);
+      (!member || b.verified===true);
     const mismatches = bindings.filter(
       (b) => !matched(b),
     );
-    const fields: [string, string][] = bindings.map((b) => [
-      "入口 " + text(b.id),
-      !fingerprint(b.observed)
-        ? "结果未知"
-        : matched(b)
-          ? "新证书已生效"
-          : "当前证书待更新",
-    ]);
+    const entryStatus = (b: Facts) => {
+      const observed = fingerprint(b.observed);
+      if (!observed) return member ? "入口证据待核对" : "结果未知";
+      if (matched(b)) return "新证书已生效";
+      if (!member) return "当前证书待更新";
+      if (expected) return observed === expected ? "目标证书 TLS 校验待核对" : "与目标证书指纹不一致";
+      const expires = integer(b.expiresAt) ?? (bindings.length === 1 ? integer(f.expiresAt) : null);
+      if (expires && expires <= now) return "当前证书已过期 · 等待签发目标";
+      if (b.verified !== true) return "当前证书 TLS 校验待核对";
+      return remaining > renewDays || expires && expires - now > renewDays * 86400000
+        ? "当前证书有效" : "当前证书有效 · 等待签发目标";
+    };
+    const fields: [string, string][] = bindings.map(b => ["入口 " + text(b.id),entryStatus(b)]);
     if (expected && !mismatches.length)
       return {
         status: "全部生效",
@@ -199,13 +207,16 @@ export function decide(j: Job, f: Facts, now: number, manual: boolean): Plan {
         detail: "全部当前入口的 TLS 指纹与目标证书一致。",
         fields,
       };
-    if (remaining > certificateRenewalDays(j))
+    if (remaining > renewDays) {
+      if (member && bindings.some(binding => !fingerprint(binding.observed) || binding.verified !== true))
+        return {...unknown("至少一个登记入口未通过 TLS 信任或域名校验。"),fields};
       return {
         status: "正常",
         tone: "good",
         detail: "证书尚未进入续期窗口。",
         fields,
       };
+    }
     if (!manual && j.managedBy !== "member" && remaining <= (j.handoffDays ?? 3))
       return {
         status: "转人工",
@@ -229,7 +240,9 @@ export function decide(j: Job, f: Facts, now: number, manual: boolean): Plan {
             fields,
           }
         : {
-            ...unknown("签发结果未知，需要责任人核对签发平台。"),
+            ...(typeof f.failureCode === "string" && Object.hasOwn(certificateFailures,f.failureCode)
+              ? {...unknown(certificateFailure(f)),status:"等待签发条件"}
+              : unknown("签发结果未知，需要责任人核对签发平台。")),
             alert: true,
             fields,
           };
@@ -463,7 +476,7 @@ export async function adapterCall(
       reference: ref,
       attemptId,
       originalOperation,
-      ...(j.certificateSsh ? {renewDays:certificateRenewalDays(j)} : {}),
+      ...(j.kind === "certificate" && j.managedBy === "member" ? {renewDays:certificateRenewalDays(j)} : {}),
       ...(op === "unbind" || op === "remove"
         ? { automatic, retainMinutes: j.retainMinutes }
         : {}),
@@ -512,9 +525,12 @@ const certificateFailures: Record<string,string> = {
   rate:"签发机构限制当前请求频率，退避后继续尝试。",
   origin:"Windows 上游证书尚未更新，等待复查。",
   deploy:"部署或入口复验未通过，已保留原证书。",
+  stale:"证书或登记入口已变化，等待重新核对。",
 };
 const certificateFailure = (facts: Facts) => typeof facts.failureCode==="string" && Object.hasOwn(certificateFailures,facts.failureCode)
   ? certificateFailures[facts.failureCode] : "签发或部署未完成，等待下一轮尝试。";
+const dnsFailureReasons = new Set(["dns","dnsMissing","dnsMismatch","dnsUnavailable"].map(code => certificateFailures[code]));
+export const isCertificateDnsFailure = (reason: string | undefined) => !!reason && dnsFailureReasons.has(reason);
 export async function reconcileExecutions(store: Store, c: LiveConfig) {
   const tasks = store.load("live").executing ?? [];
   await Promise.all(
@@ -551,6 +567,14 @@ export async function reconcileExecutions(store: Store, c: LiveConfig) {
             if (receipt.outcome==="failed") Object.assign(row.certificateEvidence ??= {},{
               failureAt:receipt.completedAt,failureReason:certificateFailure(value),
             });
+            const request = s.certificateRenewalRequests?.[row.id];
+            const result = s.certificateRenewalResults?.[row.id]?.[request ? "requested" : "automatic"];
+            const run = result && !result.finishedAt ? s.runs.find(r => r.id === result.runId) : undefined;
+            if (run?.certificate && (task.step === "issue" || task.step === "deploy")) {
+              run.certificate.steps.push({id:receipt.receiptId,operation:task.step,entry:task.target,at:receipt.completedAt,
+                result:receipt.outcome === "failed" ? "失败" : "成功",
+                detail:receipt.outcome === "failed" ? certificateFailure(value) : "按原执行编号取得回执，继续核对登记入口。"});
+            }
           });
         } else if (value.attemptId === task.id && task.stop) {
           const status =
@@ -581,7 +605,7 @@ export async function runJob(
   interactive = false,
   claim?: ScheduleClaim,
   confirmedStep?: "restore" | "backup",
-  allowWrite?: (state: Workspace) => boolean,
+  controls?: { allowWrite: (state: Workspace) => boolean; recordStep: (state: Workspace, step: CertificateRunStep) => void },
 ) {
   const key = jobKey(j),
     lock = j.kind === "binding" ? "domain/" + j.domain : key;
@@ -609,7 +633,7 @@ export async function runJob(
       "。原写任务 " +
       (pending?.id || unresolved?.attempt || (legacy && legacy.id) || j.id) +
       " 等待核对。";
-    store.change("live", (s) => storeOutcome(s, claim, "结果未知", note));
+    if (!controls) store.change("live", (s) => storeOutcome(s, claim, "结果未知", note));
     return note;
   }
   if (pending) {
@@ -679,6 +703,8 @@ export async function runJob(
       throw new Problem("记录已经更新，请重新核对。", 409);
     let controlled = false;
     let certificateFacts: Facts | undefined;
+    let operation: CertificateRunStep["operation"] = "inspect";
+    let entry: string | undefined;
     const permission =
       mode === "inspect" ? "view" : mode === "manual" ? "manage" : mode;
     let assetFields: [string, string][] = [];
@@ -741,6 +767,7 @@ export async function runJob(
       hold = false,
       attempt?: string,
       transition?: (state: Workspace) => void,
+      confirmedWrite = false,
     ) => {
       store.change("live", (s) => {
         if (interactive && !attempt) demand(s, c, j.project, j.id, permission);
@@ -808,8 +835,17 @@ export async function runJob(
               const name = text(binding?.id), ip = text(binding?.ip, 45), port = integer(binding?.port);
               return name && isIP(ip) && port && port <= 65535 && fingerprint(binding?.observed) ? [{name, ip, port}] : [];
             });
+            evidence.endpoints = certificateFacts.bindings.flatMap((binding: Facts | null) => {
+              const name = text(binding?.id), ip = text(binding?.ip,45), port = integer(binding?.port);
+              const proof = fingerprint(binding?.observed);
+              return name ? [{
+                name, ip:isIP(ip) ? ip : undefined, port:port && port <= 65535 ? port : undefined,
+                fingerprint:proof || undefined, expiresAt:integer(binding?.expiresAt) || undefined,
+                verified:!!proof && binding?.verified === true,
+              }] : [];
+            });
           }
-          if (p.status === "失败待重试" || attempt && hold) {
+          if (p.status === "失败待重试" || p.status === "等待签发条件" || attempt && hold) {
             evidence.failureAt=r.time;
             evidence.failureReason=p.detail;
           }
@@ -879,12 +915,12 @@ export async function runJob(
         const outcome =
           p.status === "执行中" || hold
             ? "结果未知"
-            : p.done || p.tone === "good"
+            : p.done || p.tone === "good" || memberCertificate && confirmedWrite
               ? "成功"
               : p.tone === "bad" || p.tone === "warn"
                 ? "异常"
                 : "成功";
-        if (claim)
+        if (claim && !controls)
           storeOutcome(
             s,
             claim,
@@ -893,9 +929,10 @@ export async function runJob(
             r.time,
             p.status !== "执行中",
           );
-        else
+        else {
+          const id = "JOB-" + randomUUID();
           s.runs.unshift({
-            id: "JOB-" + randomUUID(),
+            id,
             project: j.project,
             target: j.id,
             name: j.name,
@@ -904,6 +941,9 @@ export async function runJob(
             result: outcome,
             detail: message,
           });
+          if (controls && p.status !== "执行中")
+            controls.recordStep(s,{id,operation,entry,at:r.time,result:outcome,detail:message});
+        }
         s.runs = s.runs.slice(0, 600);
         audit(
           s,
@@ -1118,6 +1158,10 @@ export async function runJob(
       controlled,
       required,
     };
+    if (plan.step === "issue" || plan.step === "deploy") {
+      operation = plan.step;
+      entry = plan.target;
+    }
     record(
       {
         status: "执行中",
@@ -1131,7 +1175,7 @@ export async function runJob(
       attempt,
       (s) => {
         const r = s.resources.find((r) => r.id === key);
-        if (allowWrite && !allowWrite(s))
+        if (controls && !controls.allowWrite(s))
           throw new Problem("自动续签已关闭或已离开执行时段。", 409);
         if (
           (expected !== undefined && r?.time !== expected) ||
@@ -1211,6 +1255,7 @@ export async function runJob(
         false,
         attempt,
         finish,
+        true,
       );
     } catch {
       const saved = current();

@@ -7,9 +7,9 @@ import type { LiveConfig } from "./config.ts";
 import type { openStore } from "./db.ts";
 import { incidentGuide, reviewProbeEvidence } from "./incident-guide.ts";
 import { recheckIncident } from "./incident-recheck.ts";
-import { inboxText, personalAlerts, queueClosureReceipt, wecomParticipant } from "./wecom-inbox.ts";
+import { inboxText, projectedPersonalAlerts, queueClosureReceipt, wecomParticipant } from "./wecom-inbox.ts";
 import { accept, audit, Problem, reviewIncident, scrub } from "./rules.ts";
-import { memberFingerprint, recipientConfig, wecomPlan } from "./wecom-plan.ts";
+import { memberFingerprint, recipientConfig, noticeSubject, wecomTextPlan } from "./wecom-plan.ts";
 
 const commands = {方案: "plan", 进度: "plan", 接手: "claim", 复测: "recheck", 待上线: "planned",
   关闭: "dismiss", 确认: "confirm", 取消: "cancel"} as const;
@@ -54,11 +54,12 @@ export function applyWecomAction(s: Workspace, c: LiveConfig, input: WecomInput,
   const visible = view.incidents.find((i) => i.id === a!.id);
   if (!visible) throw new Problem("当前成员没有此告警权限。", 403);
   const g = incidentGuide(visible, scoped, view.resources);
-  const base = {...envelope, incident: a.id};
+  const base = {...envelope, incident: a.id, locationRevision: memberFingerprint(JSON.stringify(visible.location ?? null))};
   function queue(body: string, checkRevision?: string, confirmUntil?: number) {
     (s.wecomWork ??= []).push({...base, id: randomUUID(), body, checkRevision, confirmUntil});
   }
-  const info = a.id + " · " + a.status + " · " + a.target;
+  const subject=noticeSubject(visible,scoped);
+  const info = subject.project+" · "+subject.object+" · "+a.id+" · "+a.status;
   const source = authority(s, c, actor, a.project, a.target, "operate", now);
   const canHandle = !!source && isActiveIncident(a) && (a.status === "待接手" || a.assignee === actor);
   const next = !canHandle ? "回复「进度 " + a.id + "」可查最新记录。" : [
@@ -68,7 +69,7 @@ export function applyWecomAction(s: Workspace, c: LiveConfig, input: WecomInput,
     "关闭 " + a.id + " 核实原因",
   ].filter(Boolean).map((v) => "「" + v + "」").join("、");
   if (key === "plan") {
-    queue([info, g.headline, wecomPlan(a, g), "实测　" + g.cause, "恢复条件　" + g.recovery, "可回复　" + next].join("\n"));
+    queue(wecomTextPlan(visible,scoped,g,a.status)+"\n可回复　"+next);
     return;
   }
   if (!source) throw new Problem("当前成员没有此告警的操作权限。", 403);
@@ -80,7 +81,8 @@ export function applyWecomAction(s: Workspace, c: LiveConfig, input: WecomInput,
   if (key === "claim") {
     accept(s, a, actor, now, provenance);
     s.wecomCallbackProof.claimedAt = now;
-    queue(a.id + " · 已由你接手。\n" + wecomPlan(a, g) + (g.probe ? "\n处理后可回复「复测 " + a.id + "」。" : "") + "\n回复「方案 " + a.id + "」可查看当前可用操作。");
+    queue(a.id+" · 已由你接手。\n"+wecomTextPlan(visible,scoped,g,"已接手")+
+      (g.probe ? "\n处理后可回复「复测 " + a.id + "」。" : "")+"\n回复「方案 "+a.id+"」可查看当前可用操作。");
     return;
   }
   if (key === "recheck") {
@@ -135,7 +137,15 @@ export async function drainWecomWork(store: ReturnType<typeof openStore>, c: Liv
       const member = c.contacts[work.actor]?.userId, a = s.incidents.find((i) => i.id === work.incident);
       if (!member || !binding || binding !== work.binding || s.wecomCallbackProof?.binding !== binding ||
         memberFingerprint(member) !== work.recipient || memberFor(c, member).length !== 1) return;
-      if (work.inboxPage || (a && wecomParticipant(s, c, a, work.actor, Date.now()))) return member;
+      if (work.inboxPage) return member;
+      if (!a || !wecomParticipant(s, c, a, work.actor, Date.now())) return;
+      if (work.locationRevision) {
+        const view = structuredClone(s);
+        visibleData(view, recipientConfig(c, work.actor));
+        const visible = view.incidents.find(i => i.id === a.id);
+        if (!visible || memberFingerprint(JSON.stringify(visible.location ?? null)) !== work.locationRevision) return;
+      }
+      return member;
     };
     const update = (fn: (item: WecomWork, s: Workspace) => void) => store.change("live", (s) => {
       const item = s.wecomWork?.find((v) => v.id === work.id);
@@ -162,15 +172,16 @@ export async function drainWecomWork(store: ReturnType<typeof openStore>, c: Liv
       const w = s.wecomWork?.find((v) => v.id === work.id);
       if (!w || w.delivery !== "queued" || w.checkRevision) return;
       const at = Date.now();
-      const body = w.inboxPage ? [w.body, inboxText(personalAlerts(s, c, w.actor, at), at, w.inboxPage, true)].filter(Boolean).join("\n\n") : w.body;
+      const body = w.inboxPage ? [w.body, inboxText(projectedPersonalAlerts(s, c, w.actor, at), at, w.inboxPage, true)].filter(Boolean).join("\n\n") : w.body;
       if (!body) return;
       w.delivery = "sending"; w.attempts++;
       return body;
     });
     if (!message) continue;
-    const result = await sendWecomFeedback(recipient, message, request, push);
+    const result = await sendWecomFeedback(recipient, message, request, push, () => authorized(store.load("live")) === recipient);
     update((w, s) => {
       const a = s.incidents.find((i) => i.id === work.incident);
+      if (result.status === "已取消") { remove(s); return; }
       if (result.status === "排队中") { w.delivery = "queued"; w.next = Date.now() + 10000; w.attempts--; return; }
       if (result.status === "接口受理") {
         if (a) audit(s, a.project, "企微处置回复", a.id, w.actor, "本人回复已由企微接口受理", "企微个人回执");

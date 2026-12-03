@@ -11,7 +11,7 @@ import {
   RiCpuLine as Cpu,
   RiFlaskLine as Flask,
 } from "@remixicon/react";
-import type { View } from "@/domain/model";
+import type { CertificateBatchSubmission, View } from "@/domain/model";
 import type { ChartMonitorMetric, MonitorActionDetails } from "@/domain/monitoring";
 export const navigation = [
   {
@@ -95,5 +95,5 @@ export type IncidentEntry = "review" | "close";
 export type Send = (
   action: string,
   extras?: Record<string, unknown>,
-  onResult?: (result: MonitorActionDetails) => void,
+  onResult?: (result: MonitorActionDetails & {certificateBatch?: CertificateBatchSubmission}) => void,
 ) => Promise<boolean>;

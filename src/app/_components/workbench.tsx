@@ -25,14 +25,15 @@ import { IconButton } from "@/components/base/buttons/icon-button";
 import { Counter } from "@/components/base/badges/counter";
 import { Modal, ModalBody, ModalHeader } from "@/components/base/modal/modal";
 import { SearchField } from "@/components/base/search-field/search-field";
-import { isActiveIncident, type Mode, type Snapshot, type View, type Workspace } from "@/domain/model";
+import { isActiveIncident, type Mode, type View, type Workspace } from "@/domain/model";
+import { incidentSearchRecord } from "@/domain/incident-search";
 import { isManagedHost, managedHostEntries } from "@/domain/host-observation";
 import { billingSectionId, monitorRuleGroups } from "@/domain/project-scope";
 import { memberDestination, memberDestinationKey } from "@/domain/wecom-scan";
 import { AuditRecords } from "./audit-records";
 import { InspectionPlans } from "./inspection-plans";
 import { chartMonitorMetrics, type ChartMonitorMetric } from "@/domain/monitoring";
-import { displayStorageCapacities } from "@/domain/storage-display";
+import { readMemberSearch, readWorkbenchSnapshot, SnapshotHttpError, type MemberSnapshot } from "@/domain/member-snapshot";
 import { displayAuditRecord } from "@/domain/audit-record";
 import {
   day,
@@ -121,23 +122,33 @@ function href(location: Location) {
   return params.size ? "/#" + params : "/";
 }
 
+function snapshotParams(location: Location, team: boolean) {
+  const params = new URLSearchParams({mode:location.mode});
+  if (team && (location.view === "audit" || location.view === "tasks")) params.set("view",location.view);
+  if (team && location.view === "tasks" && location.id) params.set("record",location.id);
+  if (location.source) params.set("source",location.source);
+  return params;
+}
+
 export function Workbench() {
   const [loc, setLoc] = useState(initial),
     [ready, setReady] = useState(false);
   const [trainingOnly, setTrainingOnly] = useState(false);
   const [team, setTeam] = useState(false);
   const [resumeDestination, setResumeDestination] = useState("");
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null),
+  const [loaded, setLoaded] = useState<MemberSnapshot>(),
     [error, setError] = useState("");
   const [toast, setToast] = useState(""),
     [busy, setBusy] = useState(""),
     [dialog, setDialog] = useState<Dialog>(""),
     [query, setQuery] = useState("");
   const [search, setSearch] = useState<{key:string; records?:SearchRecords}>();
-  const modeRef = useRef<Mode>("live"),
-    sourceRef = useRef(""),
-    request = useRef(0),
-    busyRef = useRef(false);
+  const locationRef = useRef(initial), request = useRef(0), busyRef = useRef(false);
+  const cache = useRef<MemberSnapshot | undefined>(undefined);
+  const pending = useRef<AbortController | undefined>(undefined);
+  const authEpoch = useRef(0);
+  const scopeKey = snapshotParams(loc,team).toString();
+  const snapshot = loaded?.scope === scopeKey ? loaded.snapshot : null;
   const [refreshing,setRefreshing] = useState(false), refreshLock = useRef(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
@@ -147,6 +158,17 @@ export function Workbench() {
     setToast(message);
     clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(""), 5200);
+  }, []);
+  const selectLocation = useCallback((next: Location, isTeam: boolean) => {
+    if (snapshotParams(locationRef.current,isTeam).toString() !== snapshotParams(next,isTeam).toString()) {
+      ++request.current;
+      pending.current?.abort();
+      setLoaded(undefined);
+      setSearch(undefined);
+      setError("");
+    }
+    locationRef.current = next;
+    setLoc(next);
   }, []);
   useEffect(() => {
     const training = !!document.querySelector('meta[name="yunxun-workspace"][content="training"]');
@@ -177,9 +199,7 @@ export function Workbench() {
       const next = readLocation(params);
       if (training || isTeam || params.get("view") === "costs")
         window.history.replaceState({}, "", href(next));
-      modeRef.current = next.mode;
-      sourceRef.current = next.source ?? "";
-      setLoc(next);
+      selectLocation(next,isTeam);
       setDialog(next.apply ? "request" : "");
     };
     const keyboard = (event: KeyboardEvent) => {
@@ -195,44 +215,52 @@ export function Workbench() {
     window.addEventListener("hashchange", sync);
     window.addEventListener("keydown", keyboard);
     return () => {
+      ++request.current;
+      pending.current?.abort();
       window.removeEventListener("popstate", sync);
       window.removeEventListener("hashchange", sync);
       window.removeEventListener("keydown", keyboard);
       clearTimeout(toastTimer.current);
     };
-  }, []);
+  }, [selectLocation]);
   const includeTeamAudit=team && loc.view==="audit";
   const includeTasks=team && loc.view==="tasks";
-  const taskRecord=includeTasks ? loc.id : "";
-  const fetchState = useCallback(async (mode: Mode, source=sourceRef.current) => {
+  const clearDenied = useCallback((err: unknown) => {
+    if (!team || !(err instanceof SnapshotHttpError) || (err.status !== 401 && err.status !== 403)) return false;
+    ++request.current;
+    ++authEpoch.current;
+    pending.current?.abort();
+    cache.current = undefined;
+    setLoaded(undefined);
+    setSearch(undefined);
+    setError(err.status === 401 ? "请重新登录工作台。" : "当前账号无权读取此工作区。");
+    if (err.status === 401) window.location.assign("/member" + window.location.hash);
+    return true;
+  }, [team]);
+  const fetchState = useCallback(async () => {
+    const location = locationRef.current, params = snapshotParams(location,team);
     const generation = ++request.current;
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
     try {
-      const params=new URLSearchParams({mode});
-      if (includeTeamAudit) params.set("view","audit");
-      if (includeTasks) params.set("view","tasks");
-      if (taskRecord) params.set("record",taskRecord);
-      if (source) params.set("source",source);
-      const response = await fetch("/api/state?" + params, {
-        cache: "no-store",
-      });
-      if (response.status === 401 && document.querySelector('meta[name="yunxun-workspace"][content="team"]')) {
-        window.location.assign("/member" + window.location.hash);
-        return false;
+      const result = await readWorkbenchSnapshot(params,team,controller.signal,cache.current);
+      if (generation !== request.current) return false;
+      if (cache.current && cache.current.snapshot.station.operator !== result.snapshot.station.operator) {
+        ++authEpoch.current;
+        setSearch(undefined);
       }
-      if (!response.ok) throw Error(response.status===404 && source ? "该监控账号尚未接入。" : "无法读取工作台，请检查连接。");
-      const data = (await response.json()) as Snapshot;
-      if (modeRef.current === mode && sourceRef.current===source && generation === request.current) {
-        displayStorageCapacities(data.data.resources, data.mode);
-        setSnapshot(data);
-        setError("");
-        return true;
-      }
+      cache.current = result;
+      setLoaded(result);
+      setError("");
+      return true;
     } catch (error) {
-      if (generation === request.current && sourceRef.current===source)
-        setError(error instanceof Error ? error.message : "无法读取工作台，请检查连接。");
+      if (generation === request.current && !clearDenied(error))
+        setError(error instanceof SnapshotHttpError && error.status===404 && location.source ? "该监控账号尚未接入。" :
+          error instanceof Error ? error.message : "无法读取工作台，请检查连接。");
     }
     return false;
-  }, [includeTeamAudit,includeTasks,taskRecord]);
+  }, [team,clearDenied]);
   useEffect(() => {
     if (!ready) return;
     let stopped = false;
@@ -243,7 +271,7 @@ export function Workbench() {
       clearTimeout(timer);
       if (force || (!document.hidden && !busyRef.current && !refreshLock.current)) {
         inFlight=true;
-        try { await fetchState(loc.mode,loc.source); } finally { inFlight=false; }
+        try { await fetchState(); } finally { inFlight=false; }
       }
       if (!stopped) timer = setTimeout(poll, 4000);
     }
@@ -257,14 +285,12 @@ export function Workbench() {
       document.removeEventListener("visibilitychange",resume);
       window.removeEventListener("focus",resume);
     };
-  }, [ready, loc.mode, loc.source, fetchState]);
+  }, [ready, scopeKey, fetchState]);
 
   function move(target: Location, replace = false) {
     const next = resolveLocation(target);
-    modeRef.current = next.mode;
-    sourceRef.current = next.source ?? "";
     window.history[replace ? "replaceState" : "pushState"]({}, "", href(next));
-    setLoc(next);
+    selectLocation(next,team);
     setDialog("");
     if (loc.view !== next.view || (loc.group === billingSectionId && next.group !== billingSectionId))
       document.querySelector(".lii-workspace main")?.scrollTo(0, 0);
@@ -293,7 +319,12 @@ export function Workbench() {
       });
       const body = await response.json();
       if (!response.ok) throw Error(body.message || "操作未完成");
-      await fetchState(loc.mode);
+      if (onResult && body.certificateBatch) {
+        onResult(body);
+        await fetchState();
+        return true;
+      }
+      await fetchState();
       if (onResult && (body.preflight || body.batch)) onResult(body);
       else inform(body.message);
       return true;
@@ -370,7 +401,7 @@ export function Workbench() {
         if (!response.ok) throw Error(result.message || "未能发起采集。");
         message=result.message;
       }
-      if (await fetchState(loc.mode,loc.source)) inform(message || "已刷新列表。");
+      if (await fetchState()) inform(message || "已刷新列表。");
     } catch (e) { inform(e instanceof Error ? e.message : "刷新失败，请重试。"); }
     finally { refreshLock.current=false;setRefreshing(false); }
   }
@@ -392,25 +423,26 @@ export function Workbench() {
     })),
   );
   const lookup = team && loc.mode === "live" && dialog === "search" && accountSnapshot && !projectUnavailable ? query.trim().slice(0,240) : "";
-  const searchKey = lookup && JSON.stringify([loc.source,project,lookup]);
+  const searchKey = lookup && JSON.stringify([accountSnapshot?.station.operator,loc.source,project,lookup]);
   useEffect(() => {
     if (!searchKey) return;
     const controller = new AbortController();
+    const epoch = authEpoch.current;
+    const current = () => !controller.signal.aborted && epoch === authEpoch.current &&
+      snapshotParams(locationRef.current,team).toString() === scopeKey;
     const timer = setTimeout(async () => {
       const params = new URLSearchParams({mode:"live",view:"search",record:lookup});
       if (loc.source) params.set("source",loc.source);
       if (project) params.set("project",project);
       try {
-        const response = await fetch("/api/state?"+params,{cache:"no-store",signal:controller.signal});
-        if (!response.ok) throw Error("无法读取巡检与审计记录。");
-        const records = await response.json() as SearchRecords;
-        if (!controller.signal.aborted) setSearch({key:searchKey,records});
-      } catch {
-        if (!controller.signal.aborted) setSearch({key:searchKey});
+        const records = await readMemberSearch(params,controller.signal);
+        if (current()) setSearch({key:searchKey,records});
+      } catch (error) {
+        if (current() && !clearDenied(error)) setSearch({key:searchKey});
       }
     }, 200);
     return () => {clearTimeout(timer);controller.abort();};
-  }, [searchKey,loc.source,project,lookup]);
+  }, [searchKey,loc.source,project,lookup,team,scopeKey,clearDenied]);
   const searchResult = search?.key === searchKey ? search : undefined;
   const searchWorkspace = accountSnapshot?.data;
   const searchResources = team ? [...(searchWorkspace?.resources.filter(r=>r.module!=="tasks" && r.module!=="audit") ?? []),
@@ -421,14 +453,14 @@ export function Workbench() {
   const matches =
     term && searchWorkspace
       ? [
-          ...searchWorkspace.incidents.filter(within).map((a) => ({
-            id: a.id,
-            title: a.title,
-            code: a.target,
-            view: "alerts" as View,
-            group: "",
-            recordedAt: a.last,
-          })),
+          ...searchWorkspace.incidents.filter(within).map((a) => {
+            const projectName = projects.find(p => p.id === a.project)?.name ?? archive?.[a.project];
+            const record = incidentSearchRecord(a, projectName);
+            return {
+              id: a.id, title: a.guide?.headline || a.title, code: record.label,
+              searchText: record.text, view: "alerts" as View, group: "", recordedAt: a.last,
+            };
+          }),
           ...managedHostEntries(searchResources.filter(within)).filter(({records})=>
             records.some(r=>[r.name,r.id,r.code].join(" ").toLowerCase().includes(term))).map(({primary:r})=>({
             id:r.id,title:r.name,code:r.code,view:"resources" as View,group:"主机",hostMatch:true,recordedAt:0,
@@ -451,7 +483,8 @@ export function Workbench() {
           })),
         ]
           .filter((r) =>
-            "hostMatch" in r || [r.title, r.id, r.code].join(" ").toLowerCase().includes(term),
+            "hostMatch" in r || ("searchText" in r && typeof r.searchText === "string"
+              ? r.searchText : [r.title, r.id, r.code].join(" ").toLowerCase()).includes(term),
           )
           .sort((a,b)=>Number(b.id.toLowerCase()===term)-Number(a.id.toLowerCase()===term))
           .slice(0, 16)
@@ -716,7 +749,7 @@ export function Workbench() {
               <Button
                 variant="ghost"
                 size="small"
-                onClick={() => fetchState(loc.mode)}
+                onClick={() => fetchState()}
               >
                 重新连接
               </Button>
@@ -756,7 +789,7 @@ export function Workbench() {
                 onChange={(v) => go("alerts", { group: alertViews[v] })} />
               {showingRules ? (
                 <MonitorRules key={JSON.stringify([project, loc.group, loc.id])} snapshot={data} project={project}
-                  group={loc.group} selectedRule={loc.id} go={go} refresh={() => fetchState(loc.mode)}
+                  group={loc.group} selectedRule={loc.id} go={go} refresh={fetchState}
                   names={Object.fromEntries(data.data.projects.map((p) => [p.id, p.name]))} send={send} busy={!!busy} />
               ) : (
                 <Alerts key={loc.group} snapshot={data} project={project} open={open}
@@ -768,7 +801,7 @@ export function Workbench() {
               checklistHref={href({view:"station",mode:"live",source:loc.source,project,group:setupGroup,id:""})} />
           ) : includeTasks && loc.group==="任务计划" ? (
             <InspectionPlans key={[loc.source,project].join("/")} snapshot={data} project={project} setGroup={group=>go("tasks",{group})}
-              open={open} refresh={()=>fetchState(loc.mode)} inform={inform}/>
+              open={open} refresh={fetchState} inform={inform}/>
           ) : loc.view === "station" ? (
             <Station
               snapshot={data}
@@ -790,7 +823,7 @@ export function Workbench() {
               go={go}
               send={send}
               busy={!!busy}
-              onRemoved={message=>{inform(message);void fetchState(loc.mode);}}
+              onRemoved={message=>{inform(message);void fetchState();}}
             />
           )}
         </div>

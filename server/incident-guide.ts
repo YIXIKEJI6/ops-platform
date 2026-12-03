@@ -8,6 +8,8 @@ import type {
 import type { LiveConfig } from "./config.ts";
 import type { Probe } from "./probes.ts";
 import { incidentDomainEvidence, inventoryKey } from "./domain-inventory.ts";
+import { incidentServiceProbeKey } from "../src/domain/model.ts";
+import { incidentContext } from "../src/domain/incident-location.ts";
 
 export function probeIdentity(p: Probe) {
   return createHash("sha256").update(JSON.stringify([
@@ -16,10 +18,47 @@ export function probeIdentity(p: Probe) {
 }
 
 export function incidentProbe(a: Incident, c: LiveConfig) {
+  const key = incidentServiceProbeKey(a);
   return c.probes?.find(
     (p) =>
-      p.project === a.project && p.target === a.target && p.rule === a.rule,
+      p.project === a.project && p.target === a.target && p.rule === a.rule &&
+      (key === undefined || key === probeIdentity(p)),
   );
+}
+
+function renewalAdvice(a: Incident, c: LiveConfig, detail: string) {
+  const visibleDomain = incidentContext(a).domain;
+  const domain = visibleDomain || "本单登记域名";
+  const job = c.jobs?.find(j => j.kind === "certificate" && j.project === a.project && j.id === a.target &&
+    j.domain?.toLowerCase() === visibleDomain?.toLowerCase());
+  const window = job ? (job.renewDays ?? 5) + " 天续签窗口" : "登记的续签窗口";
+  const recovery = "全部登记入口通过新的 TLS 复验，证书指纹匹配新证书，有效期超出" + window + "。";
+  const retry = "回到「域名与证书」重新发起该域名续签，逐个查看部署和 TLS 复验回执。";
+  if (/DNS|公网地址记录|公网解析|HTTP-01/i.test(detail)) {
+    const unavailable = /未取得可靠|查询失败|超时/.test(detail);
+    const missing = /没有.*公网地址|缺少.*记录|NXDOMAIN/i.test(detail);
+    const mismatch = /解析地址.*不一致|地址.*不匹配/.test(detail);
+    const strategy = unavailable ? "从公网重新查询 " + domain + " 的 DNS，取得可靠应答后再决定是否改记录。" :
+      missing ? "在权威 DNS 为 " + domain + " 补齐指向公网验证入口的地址记录。" :
+      mismatch ? "核对 " + domain + " 的公网解析与 HTTP-01 验证入口，修正不一致的记录或转发。" :
+      "核对 " + domain + " 的公网 DNS 是否指向登记的 HTTP-01 验证入口。";
+    const dnsStep = unavailable ? "分别查询权威 DNS 和公共解析服务，区分超时、无记录及有效应答。" :
+      missing ? "向域名维护人确认公网验证入口，在权威 DNS 补齐 A 记录，使用 IPv6 时补齐 AAAA。" :
+      mismatch ? "对照登记的公网验证入口和公网 A/AAAA 应答，修正错误记录或网关转发。" :
+      "对照权威 DNS、公网 A/AAAA 应答与业务登记的公网验证入口。";
+    return {headline: "证书续签失败 · DNS 校验未通过", strategy, steps: [dnsStep,
+      "确认公网 80 端口将 /.well-known/acme-challenge/ 验证请求送达签发服务。", retry], recovery};
+  }
+  if (/上游证书尚未更新|部署或入口复验|部分生效/.test(detail)) return {
+    headline: "证书续签失败 · 部署入口待复验", strategy: "在 " + domain + " 的签发任务中找出仍返回旧证书或复验失败的入口。",
+    steps: ["对照每个登记入口的地址、TLS 指纹和有效期，定位尚未生效的绑定。",
+      "处理未通过的绑定，检查上游同步与网关配置，再逐入口复验。"], recovery};
+  if (/限制当前请求频率|限流|退避/.test(detail)) return {headline: "证书续签失败 · 签发机构限流",
+    strategy: "查看签发机构回执的退避时限，等待下一次允许签发的时间。",
+    steps: ["在签发任务核对失败时间和下次检查时间，避免反复提交相同申请。", retry], recovery};
+  return {headline: "证书续签失败", strategy: "到 " + domain + " 的签发任务查看这次失败停在域名验证、签发还是部署。",
+    steps: [/域名校验失败/.test(detail) ? "在域名验证回执对照实际公网验证入口与 HTTP-01 校验结果。" :
+      "对照本轮失败回执和逐入口检查，确认需要处理的阶段及目标。", retry], recovery};
 }
 
 /** visibleRows has already been projected for the reader or the individual message recipient. */
@@ -35,9 +74,9 @@ export function incidentGuide(
   const guide: Omit<IncidentGuide, "revision" | "reviewRevision"> = {
     headline: a.monitoring ? a.title : a.rule,
     cause: detail,
-    strategy: "核对最近一次异常和对应服务的日志，确认故障范围后处理。",
+    strategy: "打开本单的观测记录，按「"+(observation?.source || "采集来源")+"」追查「"+a.rule+"」的失败回执。",
     steps: [],
-    recovery: "取得晚于末次异常的有效恢复观测后复核。",
+    recovery: "同一对象的「"+a.rule+"」在末次异常后取得新的正常读数。",
     probe: !!p,
   };
   if (a.monitoring) {
@@ -49,6 +88,7 @@ export function incidentGuide(
         : a.monitoring.metric === "billingGap" ? "检查阿里云只读接入和最近一次有效额度读数。"
           : "打开资源趋势或指标来源，核对异常区间和本次阈值。";
   }
+
   if (p) {
     const tls = new URL(p.url).protocol === "https:";
     guide.recovery =
@@ -78,6 +118,8 @@ export function incidentGuide(
   } else if (observation?.status === "待核实" || a.notificationPaused) {
     guide.headline = "观测待核实";
     guide.strategy = detail.includes("凭据") ? "核对登记的只读凭据、有效期和目标任务的访问范围，再复测同一入口。" : "先恢复采集并取得新观测，再判断业务状态。";
+  } else if (a.rule === "证书续签失败" || (a.rule === "治理复核" && a.location?.certificate)) {
+    Object.assign(guide, renewalAdvice(a, c, detail));
   } else if (
     p &&
     new URL(p.url).protocol === "https:" &&
@@ -175,13 +217,16 @@ export function incidentGuide(
       Number(actual) === (p.expectedStatus ?? 200)
         ? "响应内容未匹配业务标记"
         : "入口返回 HTTP " + actual;
-    guide.strategy =
-      Number(actual) >= 500
-        ? "核对网关和上游服务在该时刻的错误日志，再复测入口。"
-        : "核对探针路径、预期状态码和响应内容，再复测入口。";
+    guide.strategy = Number(actual) >= 500 ? "核对网关与上游服务在这次失败时的响应。" :
+      Number(actual) === (p.expectedStatus ?? 200) ? "核对响应里的业务结果与原探针预期。" :
+      "核对探针请求的路径、权限及预期状态码。";
+    guide.steps = [Number(actual) >= 500 ? "按异常时间查看网关的上游状态、超时及服务实例健康记录。" :
+      p.expectedJson ? "查看原响应中的 "+p.expectedJson.path.join(".")+"，对照已登记的值和数据类型。" :
+      "核对业务路由、访问凭据和响应内容。", "在原单复测同一入口，检查 HTTP 状态和登记的业务判据。"];
   } else if (p) {
     guide.headline = "服务入口探测失败";
     guide.strategy = "检查域名解析、端口监听和连接超时，再对同一入口复测。";
+    guide.steps = ["从探针所在网络核对该地址的 DNS、目标端口和网关可达性。","修复连接后，在原单复测同一地址。"];
   } else if (docker) {
     guide.headline = detail.includes("最低数量") ? "服务运行副本不足" : "容器自检未通过";
     guide.strategy = "在 " + docker.composeProject + " 核对 " + docker.service + " 的运行副本、最近自检和依赖状态。";
@@ -194,12 +239,44 @@ export function incidentGuide(
     guide.headline = detail.includes("超过") ? "备份恢复点超出保护时限" : "缺少可验证的备份恢复点";
     guide.strategy = "核对最近一次备份任务和备份位置，再为同一对象生成并验证新的恢复点。";
     guide.steps = ["查看最近恢复点、数据损失目标及任务回执。", "检查备份计划、目标位置可用性及写入权限。", "确认对象后运行备份，再独立核对新恢复点的时间和完整性。"];
-  } else if (/CPU|内存|磁盘|系统盘/i.test(a.rule)) {
-    guide.strategy =
-      "核对异常时段的主机指标及占用最高的进程或容器，处理持续超阈值的负载。";
-  } else if (/到期|欠费/.test(a.rule)) {
-    guide.strategy =
-      "核对云控制台的到期或欠费明细，处理后登记结果，等待新的云侧观测。";
+  } else if (a.rule === "治理复核") {
+    const job = c.jobs?.find(j => j.project === a.project && j.id === a.target);
+    const action = job?.kind === "binding" ? "核对入口域名、绑定清单和最近部署回执" :
+      job?.kind === "image" ? "核对目标镜像的容器引用、保留版本和清理回执" :
+      job?.kind === "data" || job?.kind === "machine" ? "核对原备份目标、最近可验证恢复点和备份任务回执" :
+      "打开原任务，核对失败步骤和该步骤的执行回执";
+    guide.strategy = action + "。";
+    guide.steps = [action + "，确认任务和操作对象仍与登记一致。", "处理后复查同一任务，等待治理复核返回完成结果。"];
+    guide.recovery = "同一登记对象取得新的复核完成回执。";
+  } else if (a.rule === "SSH 采集可用性" || a.rule === "云账号采集可用性") {
+    const ssh = a.rule.startsWith("SSH");
+    guide.strategy = ssh ? "到「接入监控 → SSH 主机」查看这台主机最近成功时间和连接失败回执。" :
+      "到「接入监控 → 阿里云账号」核对该账号和地域本轮读取 ECS 清单的回执。";
+    guide.steps = ssh ? ["按回执核对网络连通性、已登记主机指纹或账号凭据。","恢复授权后触发一次只读采集，查看最近读数时间。"] :
+      ["核对该地域的 ECS 列表读取权限、凭据有效期和云 API 状态。","重新拉取同账号、同地域的实例清单。"];
+    guide.recovery = ssh ? "同一 SSH 主机在本次中断后取得新的有效容量读数。" : "同一账号、同一地域在中断后成功读取新的 ECS 清单。";
+  } else if ((a.monitoring && ["balance","arrears","renewal","billingGap"].includes(a.monitoring.metric)) || /实例到期|云侧欠费/.test(a.rule)) {
+    const renewal = a.monitoring?.metric === "renewal" || a.rule === "实例到期";
+    const missing = a.monitoring?.metric === "billingGap";
+    guide.strategy = missing ? "检查云账号账单读取权限和最近一次成功的额度读取时间。" : renewal ?
+      "在阿里云续费页按实例核对到期日和续费状态。" : "在阿里云资金账户核对可用额度、扣款和欠费记录。";
+    guide.steps = [missing ? "核对资金接口回执和凭据有效期，再读取一次账号额度。" : renewal ?
+      "核对项目仍使用这台实例，由负责账号处理续费，再刷新云侧到期日。" :
+      "由负责账号处理账务，刷新同一账号资金状态，确认本规则的恢复条件。"];
+    if (!a.monitoring) guide.recovery = renewal ? "云侧重新读取的实例到期日已离开预警窗口。" : "云侧重新读取同一账号，明确欠费已解除。";
+  } else if (a.monitoring || /CPU|内存|磁盘|系统盘/i.test(a.rule)) {
+    const metric=a.monitoring?.metric ?? a.rule;
+    guide.strategy = /disk|磁盘|系统盘/.test(metric) ? "查看该主机系统盘占用趋势，核对增长最快的日志、目录和容器卷。" :
+      /memory|内存/.test(metric) ? "核对可用内存趋势及占用最高的进程、容器，留意交换或内存不足记录。" :
+      /cpu|CPU/i.test(metric) ? "定位 CPU 升高开始的时间，核对主机上的高占用进程、容器及同期任务。" :
+      metric==="inbound" ? "按实例和网卡核对公网入流量趋势，定位流量上升的服务或任务。" :
+      "核对自定义指标上报对象、单位、触发阈值和持续时间。";
+    guide.steps = ["打开该对象最近的实测趋势，对照触发阈值及异常时间。", "处理异常来源后，再查看同一指标的新采样是否满足恢复条件。"];
+  }
+  if (!p && incidentServiceProbeKey(a) !== undefined && (a.status === "待接手" || a.status === "处理中")) {
+    guide.headline = "原业务入口待核实";
+    guide.strategy = "原探针配置已更改、移除或缺少历史核验条件。请核对最初故障的业务入口。";
+    guide.recovery = "使用原入口和原业务判据取得新的正常观测，或由接手人核实后登记关闭原因。";
   }
   if (a.status === "已解除" && (a.manualClosure || a.review)) {
     guide.strategy = a.manualClosure ? a.manualClosure.actor + " 已手动关闭。" + a.manualClosure.note :
@@ -219,7 +296,7 @@ export function incidentGuide(
     guide.headline, guide.reviewDomainBinding, guide.recovery, observation?.status, a.notificationPaused,
     lastFailure?.faultKey ?? lastFailure?.detail, lastFailure?.probeKey, lastFailure?.level,
   ])).digest("hex").slice(0, 24);
-  return { ...guide, revision, reviewRevision };
+  return { ...guide, registeredProbe: !!p, revision, reviewRevision };
 }
 
 export function attachIncidentGuides(s: Workspace, c: LiveConfig) {

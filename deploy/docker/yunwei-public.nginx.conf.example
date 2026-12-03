@@ -14,6 +14,10 @@ server {
     ssl_certificate_key /etc/nginx/tls/yunwei/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     client_max_body_size 16k;
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types application/javascript text/css application/json image/svg+xml;
     access_log /var/log/nginx/yunwei-access.log yunxun_public;
 
     location / {
@@ -27,6 +31,7 @@ server {
         proxy_set_header Host ops.example.org:10443;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For "";
+        proxy_set_header Accept-Encoding $http_accept_encoding;
         # 文件中使用 proxy_set_header X-Yunxun-Gateway-Key "实际的网关密钥";
         include /etc/nginx/secrets/yunxun-gateway-key.conf;
     }

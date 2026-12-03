@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 import { buildTeamServer } from "../server/team-server.ts";
+import { readWorkbenchSnapshot } from "../src/domain/member-snapshot.ts";
 
 test("成员状态和 JS/CSS 按客户端编码协商传输，字节、鉴权和缓存语义保持一致", async t => {
   const base = mkdtempSync(join(tmpdir(), "yunxun-compression-"));
@@ -26,6 +27,9 @@ test("成员状态和 JS/CSS 按客户端编码协商传输，字节、鉴权和
   const assets = {
     "fixture.js": ["application/javascript", Buffer.from("const record = '项目状态';\n".repeat(200))],
     "fixture.css": ["text/css", Buffer.from(".run { display: flex; }\n".repeat(200))],
+    "047bwtz1xfpfq.js": ["application/javascript", Buffer.from("const name = 'hash';\n".repeat(100))],
+    "turbopack-2u1d16houkiyo.js": ["application/javascript", Buffer.from("const data = [];\n".repeat(100))],
+    "08y9fkggvc_3p.css": ["text/css", Buffer.from(".list { display: flex; }\n".repeat(100))],
     "fixture.woff2": ["font/woff2", Buffer.alloc(4096, 83)],
   };
   for (const [name, [, body]] of Object.entries(assets)) writeFileSync("out/_next/static/chunks/" + name, body);
@@ -104,7 +108,7 @@ test("成员状态和 JS/CSS 按客户端编码协商传输，字节、鉴权和
     const response = await getResponse(url, {headers: {"Accept-Encoding": "*;q=0.5"}});
     assert.equal(response.status, 200);
     assert.equal(response.headers["content-type"], type);
-    assert.equal(response.headers["cache-control"], "no-store");
+    assert.equal(response.headers["cache-control"], name.startsWith("fixture.") ? "no-store" : "public, max-age=31536000, immutable");
     if (type === "font/woff2") {
       assert.equal(response.headers["content-encoding"], undefined);
       assert.deepEqual(response.body, body);
@@ -120,4 +124,92 @@ test("成员状态和 JS/CSS 按客户端编码协商传输，字节、鉴权和
       assert.deepEqual(fallback.body, body);
     }
   }
+});
+
+test("显式压缩与分区刷新在网关不协商编码时保持会话、项目权限及查询边界", async t => {
+  const {isolated}=await import("./fixtures/team-server.mjs");
+  const account="3232323232323232";
+  const {app,origin,request:api}=await isolated(t,async (_url,init)=>{
+    if(init.headers["x-acs-action"]==="GetCallerIdentity")return Response.json({AccountId:account});
+    return Response.json({Instances:{Instance:[]}});
+  });
+  app.store.change("live",state=>{
+    for(let i=0;i<420;i++){
+      const fields=Array.from({length:100},(_,n)=>["采样 "+n,
+        JSON.stringify({at:1827600000000+i*60000+n*1000,host:"fixture-"+i,source:"SSH 历史容量记录",cpu:(i*43+n*17)%100,disk:(i+n)%100})]);
+      state.resources.push({id:"fixture-"+i,code:"fixture-"+i,name:"隔离主机读数 "+i,project:"ops",module:"resources",group:"观测",owner:"值守人",
+        status:"已观测",tone:"info",time:1,fields});
+    }
+  });
+  const owner=app.members.startSession("owner"), peer=app.members.startSession("peer");
+  const get=async(params,token=owner)=>{
+    const response=await fetch(origin+"/api/state?"+new URLSearchParams({mode:"live",...params}),{
+      headers:{"Accept-Encoding":"identity",Cookie:"yunxun_test="+token},redirect:"manual"
+    });
+    const body=Buffer.from(await response.arrayBuffer());
+    assert.equal(response.headers.get("cache-control"),"no-store");
+    assert.equal(response.headers.get("content-encoding"),null);
+    const packed=response.headers.get("content-type")==="application/vnd.yunxun.snapshot+gzip";
+    return {status:response.status,packed,bytes:body.length,data:JSON.parse(packed?gunzipSync(body).toString():body.toString())};
+  };
+  const transfer={transfer:"gzip-v1"}, keys=["resources","incidents","series","runs"];
+  assert.equal((await get(transfer,"invalid")).status,401);
+  const before=await get({}),first=await get(transfer);
+  assert.equal(before.packed,false);
+  assert.ok(first.packed && before.bytes>3_000_000 && first.bytes<before.bytes/4);
+  assert.deepEqual(first.data.snapshot.data,before.data.data);
+  const known=first.data.digests.join(".");
+  const delta=await get({...transfer,known});
+  assert.equal(delta.packed,true);
+  assert.ok(delta.bytes<first.bytes/20);
+  assert.deepEqual(delta.data.digests,first.data.digests);
+  assert.ok(keys.every(key=>!(key in delta.data.snapshot.data)));
+  const replacement={id:"SCH-transport",name:"传输样本",target:"fixture-0",project:"ops",planned:1,at:1,result:"成功",detail:"隔离回执"};
+  app.store.change("live",state=>{state.runs.unshift(replacement);});
+  const changed=await get({...transfer,known});
+  assert.deepEqual(keys.filter(key=>key in changed.data.snapshot.data),["runs"]);
+  assert.deepEqual(changed.data.snapshot.data.runs,[replacement]);
+  t.diagnostic("隔离响应体字节：兼容 JSON "+before.bytes+"，首屏 gzip "+first.bytes+"，未变轮询 "+delta.bytes+"，新增 1 条回执 "+changed.bytes);
+
+  const nativeFetch=globalThis.fetch;
+  const transferred=[];
+  try {
+    globalThis.fetch=async (url,init)=>{
+      const response=await nativeFetch(new URL(url,origin),{...init,headers:{Cookie:"yunxun_test="+owner,"Accept-Encoding":"identity"}});
+      transferred.push(Number(response.headers.get("content-length")));
+      return response;
+    };
+    const params=new URLSearchParams({mode:"live"}),signal=new AbortController().signal;
+    const loaded=await readWorkbenchSnapshot(params,true,signal);
+    const next=await readWorkbenchSnapshot(params,true,signal,loaded);
+    assert.equal(next.snapshot.data.resources,loaded.snapshot.data.resources);
+    assert.equal(next.snapshot.data.runs,loaded.snapshot.data.runs);
+    assert.equal(next.snapshot.data.runs[0].id,replacement.id);
+    assert.ok(transferred[1]<transferred[0]/20);
+  } finally {globalThis.fetch=nativeFetch;}
+
+  const search=await get({...transfer,known,view:"search",record:"SCH-transport",project:"ops"});
+  assert.deepEqual(search.data,{runs:[replacement],resources:[]});
+  assert.deepEqual((await get({...transfer,view:"search"})).data,{runs:[],resources:[]});
+  for(const extra of [{view:"audit"},{view:"tasks",record:"SCH-transport"}]){
+    const switched=await get({...transfer,known,...extra});
+    assert.ok(keys.every(key=>key in switched.data.snapshot.data));
+  }
+  const other=await get({...transfer,known},peer);
+  assert.ok(keys.every(key=>key in other.data.snapshot.data));
+  const anotherSession=await get({...transfer,known},app.members.startSession("owner"));
+  assert.ok(keys.every(key=>key in anotherSession.data.snapshot.data));
+  await api("/api/team/sources",{name:"云账号",region:"cn-hangzhou",accessKeyId:"fixture",accessKeySecret:"isolated"}, "owner",201);
+  const otherCloud=await get({...transfer,known,source:account});
+  assert.equal(otherCloud.data.snapshot.station.sourceId,account);
+  assert.ok(keys.every(key=>key in otherCloud.data.snapshot.data));
+  assert.ok(!otherCloud.data.snapshot.data.resources.some(r=>r.id==="fixture-0"));
+  app.store.change("live",state=>{state.resources.push({id:"deny",code:"deny",name:"禁止查看",project:"ops",module:"access",group:"有效授权",
+    owner:"成员/owner",time:5,status:"已限制",fields:[],grant:{member:"成员/owner",target:"fixture-0",operation:"view",effect:"deny"}});});
+  const restricted=await get({...transfer,known:changed.data.digests.join(".")});
+  assert.ok(!restricted.data.snapshot.data.resources.some(row=>row.id==="fixture-0"));
+  assert.deepEqual(restricted.data.snapshot.data.runs,[]);
+  assert.equal((await get({...transfer,known:"d".repeat(176)})).status,400);
+  assert.equal((await get({...transfer,known:"x.y.z"})).status,400);
+  assert.equal((await get({...transfer,known,mode:"demo"})).status,400);
 });

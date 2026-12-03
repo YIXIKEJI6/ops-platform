@@ -16,15 +16,18 @@ import { RiskForm } from "./risk-form";
 import { DetailSheet } from "@/components/lii/detail-sheet/detail-sheet";
 import { Button } from "@/components/base/buttons/button";
 import { Textarea } from "@/components/base/textarea/textarea";
-import { Switch } from "@/components/base/switch/switch";
 import { displayAuditRecord } from "@/domain/audit-record";
 import { canOperateIncident, incidentClosure, incidentPersonName, isActiveIncident, type Incident, type Resource, type Snapshot } from "@/domain/model";
-import { incidentLocationLines } from "@/domain/incident-location";
+import { incidentContext } from "@/domain/incident-location";
+import { incidentScopeView } from "@/domain/incident-scope-view";
+import { IncidentScope } from "./incident-scope";
 import { memberSshDiskRuleName } from "@/domain/monitoring";
 import { clientConfirmed } from "@/domain/verification-evidence";
 import { collectedAcrossRestart, hostObservation, isEcsRecord, isManagedHost, managedHostId } from "@/domain/host-observation";
 import { hostCapacityDisplayRows } from "@/domain/storage-display";
 import { certificateExpiry, dateTime, time, type IncidentEntry, type Navigate, type Send } from "./catalog";
+import { CertificateDetail } from "./certificate-controls";
+import { certificateDateAt, certificateExpiryField } from "@/domain/certificate-scope";
 import { Avatar, InfoPairs, Segments, SelectControl, Status } from "./pieces";
 
 type Props = {
@@ -53,7 +56,7 @@ export function Detail(props: Props) {
     incident?.id || reference || id,
     s.projects.find((p) => p.id === (incident?.project ?? r?.project))?.name ??
       snapshot.station.archivedProjectNames?.[incident?.project ?? r?.project ?? ""] ??
-      (r?.module==="audit" && !r.project ? "工作台" : "账号级"),
+      (incident ? incidentContext(incident).project : r?.module==="audit" && !r.project ? "工作台" : "账号级"),
     snapshot.mode === "demo" ? "演示记录" : "接入数据",
   ].join(" · ");
   return (
@@ -105,12 +108,13 @@ function IncidentBody({
     查看告警规则
   </Button>;
   const act = (action: string) => send(action, { id: a.id });
-  const locations = incidentLocationLines(a);
   async function copy() {
+    const scope = incidentScopeView(a, true);
     const lines = [
       a.id + " " + a.title,
-      "对象 " + a.target,
-      ...locations,
+      "项目 " + scope.project,
+      scope.objectLabel + " " + scope.object,
+      ...scope.locations,
       "级别 " + a.level,
       ...a.observations
         .slice(-5)
@@ -140,13 +144,8 @@ function IncidentBody({
           {a.status}
         </Status>
       </div>
-      <p className="incident-target">
-        {a.target}
-        {a.assignee && <span> · {incidentPersonName(a, a.assignee)}已接手</span>}
-      </p>
-      <ul className="alert-locations detail-locations" aria-label="服务器与入口">
-        {locations.map((line, index) => <li key={index}>{line}</li>)}
-      </ul>
+      <IncidentScope incident={a} detailed/>
+      {a.assignee && <p className="incident-assignee">接手人　{incidentPersonName(a,a.assignee)}</p>}
       <Segments
         label="告警详情分类"
         items={["处置概况", "通知记录", "处理时间线", "事件信息"]}
@@ -156,7 +155,7 @@ function IncidentBody({
       {tab === "事件信息" && (
         <InfoPairs
           items={[
-            ["监控对象", a.target],
+            ["监控对象编号", a.target],
             ["触发规则", <>{a.monitoring ? a.title : a.rule} {ruleLink}</>],
             [
               "责任人",
@@ -420,9 +419,17 @@ function RecordBody({
     if (!network.length) network.push(["IP 地址", "暂未取得"]);
   }
   const audit = r.module === "audit" ? displayAuditRecord(r) : undefined;
-  const fields = audit ? audit.fields : r.group === "ECS 主机"
+  const sourceFields = audit ? audit.fields : r.group === "ECS 主机"
     ? r.fields.filter(([key]) => key !== "私网 IP" && key !== "公网 IP")
     : r.fields;
+  const fields = r.certificateRenewal ? sourceFields.flatMap(([key,value]): [string,string][] => {
+    if (key === certificateExpiryField || (key === "绑定目标" && r.certificateRenewal?.state === "unbound")) return [];
+    if (key === "最近成功读取") {
+      const at = certificateDateAt(value);
+      return [["最近成功读取（北京时间）",at === undefined ? "待核实" : certificateExpiry(at)]];
+    }
+    return [[key,value]];
+  }) : sourceFields;
   const unlockCommand = r.sshMonitor?.status === "等待解锁" &&
     /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$/.test(r.project) && /^i-[a-z0-9]+$/.test(r.code)
     ? `/usr/bin/python3 "$HOME/Library/Application Support/YunxunOps/current/server/ssh-monitor-transport.py" --unlock ${r.project} ${r.code}` : "";
@@ -505,39 +512,16 @@ function RecordBody({
         {parentInspection &&
           <Button size="small" variant="secondary" onClick={()=>open(parentInspection.id)}>查看所属计划</Button>}
       </div>
-      {r.certificateRenewal && (
-        <section className="detail-section" aria-label="证书续签">
-          <div className="notice-heading">
-            <h3>自动续签</h3>
-            <Switch size="sm" aria-label="自动续签" isSelected={r.certificateRenewal.enabled}
-              isDisabled={busy || !r.certificateRenewal.editable}
-              onChange={enabled=>void send("certificateAutoRenew",{id:r.id,project:r.project,enabled})}/>
-          </div>
-          <InfoPairs items={[
-            ["续签状态",r.certificateRenewal.status],
-            ...(r.certificateRenewal.enabled && r.certificateRenewal.connected && r.certificateRenewal.renewDays !== undefined ? [
-              ["续签时间","到期前 "+r.certificateRenewal.renewDays+" 天起"] as [string,string],
-              ["失败告警","剩余 3 天仍未续签时通知负责人"] as [string,string],
-            ] : []),
-            ...(r.certificateRenewal.windowOpensAt ? [["进入续签窗口（北京时间）",certificateExpiry(r.certificateRenewal.windowOpensAt)] as [string,string]] : []),
-            ...(r.certificateRenewal.nextCheckAt ? [["下一次检查（北京时间）",certificateExpiry(r.certificateRenewal.nextCheckAt)] as [string,string]] : []),
-            ...(r.certificateRenewal.expiresAt && !fields.some(([key])=>key==="到期时间（北京时间）") ?
-              [["到期时间（北京时间）",certificateExpiry(r.certificateRenewal.expiresAt)] as [string,string]] : []),
-            ...(r.certificateRenewal.failureAt ? [["最近一次续签异常",dateTime(r.certificateRenewal.failureAt,true)] as [string,string]] : []),
-            ...(r.certificateRenewal.failureReason ? [["失败原因",r.certificateRenewal.failureReason] as [string,string]] : []),
-          ]}/>
-          {r.certificateRenewal.canRenew && <Button size="small" variant="primary" disabled={busy}
-            onClick={()=>void send("certificateRenewNow",{id:r.id,project:r.project})}>一键续签</Button>}
-        </section>
-      )}
+      {r.certificateRenewal && <CertificateDetail row={r} open={open} busy={busy} send={send}
+        projectName={snapshot.data.projects.find(project => project.id === r.project)?.name ?? snapshot.station.archivedProjectNames?.[r.project] ?? r.project}/>}
       <InfoPairs
         items={[
           audit ? ["操作人", audit.name] : ["负责人 / 执行人", r.owner || "待登记"],
           ...(audit?.userid ? [["企业微信账号", audit.userid] as [string,string]] : []),
-          [r.module==="audit" ? "操作时间" : "最近记录", r.time ? dateTime(r.time,r.module==="audit") : "尚无观测"],
+          [r.certificateRenewal ? "最近记录（北京时间）" : r.module==="audit" ? "操作时间" : "最近记录",
+            r.time ? r.certificateRenewal ? certificateExpiry(r.time) : dateTime(r.time,r.module==="audit") : "尚无观测"],
           ...network,
-          ...(receipt ? fields.filter(([key]) => summaryFields.includes(key)) : fields).map(([key,value]):[string,string]=>
-            key==="到期时间（北京时间）" && r.certificateRenewal?.expiresAt ? [key,certificateExpiry(r.certificateRenewal.expiresAt)] : [key,value]),
+          ...(receipt ? fields.filter(([key]) => summaryFields.includes(key)) : fields),
         ]}
       />
       {host && last && (

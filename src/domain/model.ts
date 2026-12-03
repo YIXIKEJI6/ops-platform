@@ -23,10 +23,11 @@ export type Project = {
   personal?: boolean;
 };
 export const projectNameKey = (name: string) => name.trim().normalize("NFC").toLowerCase();
-export type Entry = { at: number; title: string; detail: string };
+export type Entry = { at: number; title: string; detail: string; memberRecheckRequest?: string };
 export type Observation = {
   faultKey?: string;
   probeKey?: string | null;
+  serviceProbe?: true;
   level?: Level;
   validUntil?: number;
   at: number;
@@ -65,6 +66,12 @@ export type Incident = {
   /** 成员工作台负责投递自助接入主机的告警，与值守进程共用原单。 */
   memberWecom?: boolean;
   memberCanHandle?: boolean;
+  handoffTo?: string;
+  handoffKind?: "member" | "station" | "queue";
+  memberRecheck?: {
+    id: string; requestId: string; actor: string; probeKey: string; requestedAt: number; expires: number;
+    status: "等待值守机" | "值守机已领取" | "完成" | "结果未知" | "已取消";
+  };
   /** 成员端对可见告警的姓名投影。原始身份仍用于处置与审计。 */
   displayNames?: Record<string, string>;
   monitoring?: MonitorEvidence;
@@ -114,8 +121,12 @@ export type Incident = {
   repair?: { result: string; detail: string };
 };
 export type IncidentLocation = {
+  projectName?: string;
+  objectName?: string;
+  domain?: string;
+  certificate?: boolean;
   hosts: { name: string; addresses: { label: string; ip: string }[]; sources: string[] }[];
-  entries: { label: string; value: string }[];
+  entries: { label: string; value: string; role?: "entry" | "observed" | "deployment" | "issuer"; host?: string; ambiguous?: boolean }[];
   scope: "hosts" | "entry" | "account" | "unknown";
 };
 export type IncidentReviewOutcome = "待上线" | "误报" | "确认故障";
@@ -124,6 +135,13 @@ export function incidentPersonName(incident: Incident, actor: string) {
     ? incident.displayNames[actor] : actor;
 }
 export const incidentReviewLabel = "核实或解除告警";
+/** 老版本服务探针已保存判据指纹，缺少指纹的历史探针故障需人工核实。 */
+export function incidentServiceProbeKey(a: Incident): string | null | undefined {
+  const first = a.observations?.[0];
+  if (!first) return;
+  if (first.serviceProbe || first.source === "后台服务探针" || first.source === "单步修复复查器" ||
+      / · (手动巡检|定向复测)$/.test(first.source)) return first.probeKey ?? null;
+}
 export function isActiveIncident(a: Pick<Incident, "status">) {
   return a.status === "待接手" || a.status === "处理中";
 }
@@ -140,6 +158,7 @@ export type IncidentGuide = {
   steps: string[];
   recovery: string;
   probe: boolean;
+  registeredProbe?: boolean;
   reviewDomainBinding?: string;
   manualCertificate?: boolean;
   certificateJob?: string;
@@ -164,6 +183,66 @@ export type ServiceTaskReceipt = {
   lastConfirmed?: {status: "已完成" | "已失败"; checkedAt: number; completedAt?: number};
   canCheck?: boolean;
 };
+export type CertificateRequestKind = "manual" | "batch" | "check";
+export type CertificateListFilter = { project: string; query: string; status: string };
+export type CertificateBatchSubmission = {
+  id: string;
+  at: number;
+  filter: CertificateListFilter;
+  items: {
+    registration: string;
+    project: string;
+    target: string;
+    domain: string;
+    server?: string;
+    queued: boolean;
+    status: string;
+    detail: string;
+    result?: CertificateRenewalResult;
+  }[];
+};
+export type CertificateRenewalResult = {
+  trigger: CertificateRequestKind | "automatic";
+  startedAt: number;
+  finishedAt?: number;
+  status: string;
+  detail: string;
+  runId?: string;
+  batchId?: string;
+  changed?: boolean;
+};
+export type CertificateEndpointEvidence = {
+  name: string;
+  ip?: string;
+  port?: number;
+  fingerprint?: string;
+  expiresAt?: number;
+  verified: boolean;
+};
+export type CertificateRenewal = {
+  domain: string;
+  enabled: boolean;
+  connected: boolean;
+  editable: boolean;
+  status: string;
+  registration?: string;
+  linkedRegistration?: string;
+  state: "due" | "check" | "healthy" | "busy" | "held" | "unbound" | "observed" | "unavailable" | "readonly";
+  reason: string;
+  server?: string;
+  endpoints?: CertificateEndpointEvidence[];
+  requested?: CertificateRenewalResult;
+  automatic?: CertificateRenewalResult;
+  renewDays?: number;
+  canRenew?: boolean;
+  canCheck?: boolean;
+  expiresAt?: number;
+  windowOpensAt?: number;
+  nextCheckAt?: number;
+  failureAt?: number;
+  failureReason?: string;
+  failureKind?: "dns";
+};
 export type Resource = {
   memberOperationId?: number;
   memberCanRemoveHost?: boolean;
@@ -177,10 +256,9 @@ export type Resource = {
   backupSource?: "docker" | "ecs" | "ssh";
   sshInventoryHost?: string;
   sshInventory?: { at: number; seconds?: number; docker: InventoryRead; sites: InventoryRead; backups: InventoryRead; sitesPartial?: boolean };
-  certificateRenewal?: { domain: string; enabled: boolean; connected: boolean; editable: boolean; status: string; renewDays?: number;
-    canRenew?: boolean; expiresAt?: number; windowOpensAt?: number; nextCheckAt?: number; failureAt?: number; failureReason?: string };
+  certificateRenewal?: CertificateRenewal;
   certificateEvidence?: { at?: number; expiresAt?: number; verified?: boolean; failureAt?: number; failureReason?: string;
-    bindings?: { name: string; ip: string; port: number }[] };
+    bindings?: { name: string; ip: string; port: number }[]; endpoints?: CertificateEndpointEvidence[] };
   lastBackupPoint?: { at: number; observedAt: number };
   dockerService?: {
     instanceId: string; sampledAt: number; validUntil: number; checkedAt?: number;
@@ -299,9 +377,15 @@ export type OperationClock = {
   next: number;
   active?: { id: string; pid: number; worker: string; until: number };
 };
+export type CertificateRunStep = Pick<Run,"id" | "at" | "result" | "detail"> & {
+  operation: "inspect" | "issue" | "deploy";
+  entry?: string;
+};
 export type Run = {
   inspectionPlan?: string;
   schedule?: RunSchedule;
+  certificate?: { actor: string; trigger: CertificateRenewalResult["trigger"]; status: string; domain: string; server: string;
+    steps: CertificateRunStep[]; endpoints?: CertificateEndpointEvidence[] };
   rule?: string;
   retrySafe?: boolean;
   review?: string;
@@ -394,7 +478,7 @@ export type EndpointCertificate = {
 };
 export type WecomWork = {
   id: string; actor: string; recipient: string; binding: string; at: number;
-  body: string; checkRevision?: string; confirmUntil?: number; attempts: number; next: number;
+  body: string; locationRevision?: string; checkRevision?: string; confirmUntil?: number; attempts: number; next: number;
   delivery: "queued" | "sending" | "unknown";
 } & ({incident: string; inboxPage?: never} | {inboxPage: number; incident?: never});
 export type Workspace = {
@@ -409,7 +493,9 @@ export type Workspace = {
   nginxInventories?: Record<string, NginxInventory>;
   endpointCertificates?: Record<string, EndpointCertificate>;
   certificateAutoRenew?: Record<string, boolean>;
-  certificateRenewalRequests?: Record<string, { actor: string; at: number }>;
+  certificateRenewalRequests?: Record<string, { actor: string; at: number; kind?: CertificateRequestKind; batchId?: string }>;
+  certificateRenewalResults?: Record<string, { requested?: CertificateRenewalResult; automatic?: CertificateRenewalResult }>;
+  certificateBatches?: Record<string, CertificateBatchSubmission[]>;
   operationClocks?: Record<string, OperationClock>;
   riskOverrides?: Record<
     string,
@@ -440,6 +526,7 @@ export type RiskSettings = {
 };
 export type Station = {
   inspections?: import("./inspections.ts").InspectionView;
+  recentCertificateBatches?: CertificateBatchSubmission[];
   team?: boolean;
   cloudWorker?: number;
   archivedProjectNames?: Record<string,string>;

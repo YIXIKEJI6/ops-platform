@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { auditDays } from "./audit-policy.ts";
-import { isActiveIncident } from "../src/domain/model.ts";
+import { incidentServiceProbeKey, isActiveIncident } from "../src/domain/model.ts";
 import { recoveryAuditMessages, recoveryAuditOutcome } from "../src/domain/audit-record.ts";
 import type {
   Incident,
@@ -121,18 +121,14 @@ export function startNoticeClock(a: Incident, n: Notice, at: number) {
     detail: n.channel + " 已发出，按本次事件时限等待接手。",
   });
 }
-export function escalate(s: Workspace, mode: Mode, now: number) {
+export function escalationDue(a: Incident, now: number) {
+  return !!a.backup && !a.awaitingDispatch && !a.notificationPaused &&
+    a.status === "待接手" && !a.escalated && now >= a.deadline;
+}
+export function escalate(s: Workspace, mode: Mode, now: number, incidents = s.incidents) {
   let changed = false;
-  for (const a of s.incidents) {
-    if (
-      !a.backup ||
-      a.awaitingDispatch ||
-      a.notificationPaused ||
-      a.status !== "待接手" ||
-      a.escalated ||
-      now < a.deadline
-    )
-      continue;
+  for (const a of incidents) {
+    if (!escalationDue(a, now)) continue;
     a.escalated = true;
     changed = true;
     queueNotices(a, mode, "后备", a.backup, now);
@@ -182,9 +178,11 @@ export function verify(s: Workspace, a: Incident, actor: string, now: number) {
   if (a.status === "已解除") return a.manualClosure ? "这条告警已手动关闭" : "这条告警已由值守人员核实解除";
   if (a.status === "已恢复") return "告警已恢复";
   const obs = a.observations.at(-1);
+  const expectedProbe = incidentServiceProbeKey(a);
   const ok =
     !a.notificationPaused &&
     obs?.status === "恢复" &&
+    (expectedProbe === undefined || (expectedProbe !== null && obs.probeKey === expectedProbe)) &&
     obs.at > a.last &&
     now <= (obs.validUntil ?? obs.at + 15 * 60000);
   const msg = ok ? recoveryAuditMessages.recovered : recoveryAuditMessages.pending;
@@ -203,6 +201,7 @@ export function verify(s: Workspace, a: Incident, actor: string, now: number) {
 }
 export interface Signal {
   probeKey?: string;
+  serviceProbe?: true;
   conditionKey?: string;
   certificateFingerprint?: string;
   evaluated?: boolean;
@@ -348,9 +347,13 @@ export function observe(
 ) {
   const { target, rule, level, observedAt, status, detail } = input;
   const minutes = s.policy?.overrides[p.id] ?? s.policy ?? defaults;
-  const matches = s.incidents.filter(
-    (a) => a.project === p.id && a.target === target && a.rule === rule,
-  );
+  const matches = s.incidents.filter(a => {
+    if (a.project !== p.id || a.target !== target || a.rule !== rule) return false;
+    // 保留原单对应的业务入口。更换 URL 或业务判据后，新配置的成功只能证明新入口。
+    if (!isActiveIncident(a)) return true;
+    const key = incidentServiceProbeKey(a);
+    return key === undefined || key === input.probeKey;
+  });
   let a = matches.find(isActiveIncident);
   const lastCase = matches[0];
   const latestObservation = matches.flatMap((item) => item.observations).reduce((at, o) => Math.max(at, o.at), 0);
@@ -397,7 +400,9 @@ export function observe(
     at: observedAt,
     status,
     source: input.source || (mode === "demo" ? "演练探针" : "接入采集器"),
-    ...(condition && {faultKey: condition, probeKey: input.probeKey ?? null, level}),
+    ...(condition && {faultKey: condition, level}),
+    probeKey: input.probeKey ?? (condition ? null : undefined),
+    ...(input.serviceProbe && {serviceProbe: true as const}),
     ...(input.validUntil !== undefined ? { validUntil: input.validUntil } : {}),
     detail,
   };

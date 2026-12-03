@@ -3,7 +3,8 @@ import { isIP } from "node:net";
 import { signRpc } from "./aliyun.ts";
 import type { Incident, Notice, Station } from "../src/domain/model.ts";
 import type { LiveConfig } from "./config.ts";
-import { memberFingerprint, wecomIncidentCard } from "./wecom-plan.ts";
+import { memberFingerprint, wecomIncidentCard, wecomTextPlan } from "./wecom-plan.ts";
+import { incidentGuide } from "./incident-guide.ts";
 import type { WecomPush } from "./wecom-bot.ts";
 export { wecomIncidentCard } from "./wecom-plan.ts";
 
@@ -216,7 +217,8 @@ async function sendWecomMessage(member: string, message: object, request: typeof
   } catch { return {status: "待核对"}; }
 }
 
-export function sendWecomFeedback(member: string, body: string, request: typeof fetch = fetch, push?: WecomPush, allowed?: () => boolean) {
+export async function sendWecomFeedback(member: string, body: string, request: typeof fetch = fetch, push?: WecomPush, allowed?: () => boolean) {
+  if (allowed && !allowed()) return {status:"已取消" as const};
   // 企微文本消息上限为 2048 字节，保留完整字符。
   let content = "", length = 0;
   for (const ch of body) {
@@ -266,6 +268,7 @@ export async function sendNotice(
           detail: "需配置企业自建应用及该责任人的成员 ID。",
         };
       let result: {status: Result["status"]; code?: number; errmsg?: string; providerId?: string};
+      let textFallback=false;
       if (n.stage === "关闭回执") {
         if (!inbox?.closureText || !singleUser(contact.userId) || (n.closure?.recipient && n.closure.recipient !== memberFingerprint(contact.userId)) ||
           Object.values(c.contacts).filter((v) => v.userId === contact.userId).length !== 1)
@@ -276,10 +279,19 @@ export async function sendNotice(
           msgtype: "template_card", template_card: wecomIncidentCard(a, n, c, replyVerified, inbox?.activeCount,inbox?.memberUrl),
         };
         result = push ? await push(contact.userId, message) : await sendWecomMessage(contact.userId, message, request, allowed);
+        // 仅在接口明确拒绝消息类型或模板参数后使用文字。无回执时保留原请求。
+        if (result.status === "失败" && (result.code === 40008 || result.code === 40058)) {
+          const card=message.template_card, link=card.card_type==="text_notice" ? card.card_action.url : undefined;
+          const guide=a.guide ?? incidentGuide(a,c,[]);
+          const body=wecomTextPlan(a,c,guide,n.stage,link)+(replyVerified && !link ? "\n回复「方案 "+a.id+"」查看原单进度。" : "");
+          result=await sendWecomFeedback(contact.userId,body,request,push,allowed);
+          textFallback=true;
+        }
       }
       if (result.status === "已取消") return cancelled;
       if (result.status === "排队中") return {status: "排队中", detail: "等待内测机器人重新连接。"};
-      if (result.status === "接口受理") return {status: result.status, providerId: result.providerId, detail: "企微已接受发送请求，阅读状态待确认。"};
+      if (result.status === "接口受理") return {status: result.status, providerId: result.providerId, detail: textFallback ?
+        "企微已受理原单的文字通知，阅读状态待确认。" : "企微已接受发送请求，阅读状态待确认。"};
       if (result.status === "待核对") return {status: result.status, detail: "连接中断或无法确认回执，需核对原请求。"};
       return rejectedWecom(result.code, result.errmsg, "企微未接受该收件人或请求，错误码 ");
     }

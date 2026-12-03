@@ -15,7 +15,8 @@ import { Counter } from "@/components/base/badges/counter";
 import { Button } from "@/components/base/buttons/button";
 import { cx } from "@/utils/cx";
 import { canOperateIncident, incidentPersonName, isActiveIncident, type Incident, type Snapshot } from "@/domain/model";
-import { incidentLocationLines } from "@/domain/incident-location";
+import { incidentContext } from "@/domain/incident-location";
+import { IncidentScope } from "./incident-scope";
 import { dateTime, time, type IncidentEntry, type Navigate, type Send } from "./catalog";
 import { Avatar, EmptyState, RecordTable, Status } from "./pieces";
 import { HostTrends } from "./host-trends";
@@ -38,6 +39,8 @@ export function AlertTable({
   const rows = items.map((a) => {
     const demo = snapshot.mode === "demo", operator = snapshot.station.operator;
     const person = incidentPersonName(a, a.assignee || a.owner);
+    const projectName=snapshot.data.projects.find(p=>p.id===a.project)?.name ??
+      snapshot.station.archivedProjectNames?.[a.project] ?? incidentContext(a).project;
     const canReview = isActiveIncident(a) && canOperateIncident(a, operator, demo) &&
       (demo || a.status === "待接手" || a.assignee === operator);
     return {
@@ -46,17 +49,17 @@ export function AlertTable({
       cells: [
         <div className="row-identity">
           <span className="record-name">{a.guide?.headline || a.title}</span>
-          <small className="record-sub"><span className="alert-mobile-state">{a.status} · {person && person + " · "}</span>{a.target}{a.status === "已解除" &&
-            (a.manualClosure ? " · 手动关闭" + (a.review ? " · " + a.review.outcome : "") :
-              a.review && (a.review.mute ? " · 手动关闭（误报）" : " · " + a.review.outcome))}</small>
-          <ul className="alert-locations" aria-label="服务器与入口">
-            {incidentLocationLines(a).map((line, index) => <li key={index}>{line}</li>)}
-          </ul>
+          <small className="alert-inline-project">{projectName} · {a.id}</small>
+          <IncidentScope incident={a}/>
+          {a.status==="已解除" && (a.manualClosure || a.review) && <small className="record-sub">{
+            a.manualClosure ? "手动关闭"+(a.review ? " · "+a.review.outcome : "") :
+            a.review?.mute ? "手动关闭（误报）" : a.review?.outcome}</small>}
+          <small className="alert-mobile-state">{a.status} · {person}</small>
         </div>,
         <Status tone={a.level === "紧急" ? "bad" : "warn"} dot>
           {a.level}
         </Status>,
-        snapshot.data.projects.find((p) => p.id === a.project)?.name ?? snapshot.station.archivedProjectNames?.[a.project] ?? a.project,
+        projectName,
         <span className="person">
           <Avatar name={person} />
           {person}
@@ -227,9 +230,7 @@ export function Overview({
                 go("alerts", { project: a.project, id: a.id });
               const canClaim =
                 a.status === "待接手" &&
-                (snapshot.mode === "demo" ||
-                  (a.canOperate !== false &&
-                    [a.owner, a.backup].includes(snapshot.station.operator)));
+                canOperateIncident(a,snapshot.station.operator,snapshot.mode==="demo");
               return (
                 <li key={a.id}>
                   <span
@@ -243,14 +244,12 @@ export function Overview({
                         {a.level}
                       </Status>
                       <span>
-                        {scopedName(a.project)} · {a.id}
+                        {scopedName(a.project)} · {a.id} · {time(a.last)} 触发
                       </span>
                     </div>
                     <h3>{a.guide?.headline || a.title}</h3>
-                    <p>
-                      {a.target} <span>· {time(a.last)} 触发</span>
-                    </p>
-                    {a.monitoring && <p className="queue-evidence">{a.observations.at(-1)?.detail} · {incidentPersonName(a, a.assignee || a.owner)}</p>}
+                    <IncidentScope incident={a}/>
+                    {a.monitoring && <p className="queue-evidence">{a.observations.at(-1)?.detail}</p>}
                   </div>
                   <span className="queue-state">
                     {a.status}

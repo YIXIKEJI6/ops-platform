@@ -117,14 +117,15 @@ def facts(site, renew_days=DEFAULT_RENEW_DAYS):
     for entry, address in site["entries"].items():
         fingerprint, limit, verified = peer(domain, address, known)
         binding = {"id": entry, "observed": fingerprint, "verified": verified, "safeRetry": bool(fingerprint)}
-        if fingerprint:
-            host, _, port = address.rpartition(":")
-            try:
-                ip = ip_address(host.strip("[]"))
-                if not ip.is_loopback:
-                    binding.update(ip=str(ip), port=int(port))
-            except ValueError:
-                pass
+        host, _, port = address.rpartition(":")
+        try:
+            ip = ip_address(host.strip("[]"))
+            if not ip.is_loopback:
+                binding.update(ip=str(ip), port=int(port))
+        except ValueError:
+            pass
+        if limit:
+            binding["expiresAt"] = limit
         bindings.append(binding)
         if limit:
             dates.append(limit)
@@ -302,7 +303,13 @@ def operate(request):
     state.mkdir(exist_ok=True)
     operation = request.get("operation")
     if operation == "inspect":
-        return {**facts(site, renew_days), "renewDays": renew_days}
+        observed = facts(site, renew_days)
+        if observed["issueSafe"] and observed["expiresAt"] - now() <= renew_days * DAY * 1000:
+            try:
+                verify_http01_dns(site, config["edge"])
+            except Failed as error:
+                observed.update(issueSafe=False, failureCode=error.code)
+        return {**observed, "renewDays": renew_days}
     attempt = request.get("attemptId")
     if operation not in {"issue", "deploy", "execution-status", "cancel"} or not isinstance(attempt, str) or not ID.fullmatch(attempt):
         raise ValueError("invalid operation")

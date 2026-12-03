@@ -23,3 +23,8 @@ team-lan.json
 *.pem
 *.p12
 *.pfx
+
+# 证书交付端本机文件
+known-hosts
+edge-key
+last-result.txt

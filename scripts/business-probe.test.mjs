@@ -4,6 +4,8 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { emptyWorkspace } from "../src/domain/model.ts";
 import { probe, validateProbes } from "../server/probes.ts";
+import { incidentGuide, incidentProbe } from "../server/incident-guide.ts";
+import { verify } from "../server/rules.ts";
 import { receiptBinding, validTaskReceiptSource } from "../server/task-receipts.ts";
 import { personalSetup } from "../src/domain/access-checklist.ts";
 import { verifyTaskReceipt } from "../server/lab/task-receipt.mjs";
@@ -51,6 +53,59 @@ test("业务回执只核对指定字段和值类型，缺失、超长和格式�
     server.closeAllConnections();
     await closed;
   }
+});
+
+test("更换 URL 或业务字段不会关闭原故障，原入口恢复才能关原单", async t => {
+  const serverState = { checkout: 503, health: 200, result: "pending" };
+  const server = createServer((req, res) => {
+    res.statusCode = req.url === "/checkout" ? serverState.checkout : serverState.health;
+    res.end(JSON.stringify({state: serverState.result}));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const original = { ...target, url: origin + "/checkout", expectedJson: {path:["state"], equals:"done"} };
+  const health = { ...target, url: origin + "/health" };
+  const workspace = emptyWorkspace();
+  const store = { change: (_mode, edit) => edit(workspace) };
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const check = p => {
+    now += 100;
+    validateProbes([p], config);
+    return probe(store, {...config, probes:[p]}, p, "隔离巡检");
+  };
+  await check(original);
+  const old = workspace.incidents[0];
+  // 现存活动单没有新版标识，但保留了首次故障的探针指纹。
+  delete old.observations[0].serviceProbe;
+  await check(health);
+  assert.equal(old.status, "待接手");
+  const updated = {...config, probes:[health]};
+  assert.equal(incidentProbe(old, updated), undefined);
+  assert.equal(incidentGuide(old, updated, workspace.resources).headline, "原业务入口待核实");
+  serverState.health = 503;
+  await check(health);
+  assert.equal(workspace.incidents.length, 2);
+  const changed = workspace.incidents[0];
+  assert.notEqual(changed.id, old.id);
+  serverState.health = 200;
+  await check(health);
+  assert.equal(changed.status, "已恢复");
+  assert.equal(old.status, "待接手");
+  serverState.checkout = 200;
+  await check({...original, expectedJson:{path:["state"], equals:"pending"}});
+  assert.equal(old.status, "待接手");
+  await check(original);
+  assert.equal(old.status, "待接手");
+  const mismatch = structuredClone(old);
+  mismatch.observations.push({...changed.observations.at(-1), at:now+1});
+  verify(workspace, mismatch, "复核人", now+2);
+  assert.equal(mismatch.status, "待接手");
+  serverState.result = "done";
+  await check(original);
+  assert.equal(old.status, "已恢复");
 });
 
 test("受保护的查询只使用登记的 HTTPS 凭据，缺少授权时保留未知", async () => {

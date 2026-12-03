@@ -10,6 +10,9 @@ import { controlledKey, nativeId, policyFile, readInspectionPolicy } from "./ins
 import { receiptPlans, receiptFinished } from "./task-receipts.ts";
 import { sampleService } from "./probes.ts";
 import { scrub } from "./rules.ts";
+import { hasPendingRecheck, processRechecks, sampleRecheck, type RecheckClaim, type RecheckReceipt } from "./member-rechecks.ts";
+import { memberCanRecheck } from "./team-workspace.ts";
+import { TeamMembers, teamDirectory } from "./team-members.ts";
 import { inspectionFrames } from "./inspection-transfer.ts";
 
 type Store=ReturnType<typeof openStore>;
@@ -61,14 +64,44 @@ export function stationRun(run:Run,plans:LocalPlan[]):Run {
   return {id:run.id,project:run.project,target:run.target,name:run.name,planned:run.planned,at:run.at,result:run.result,
     detail:scrub(run.detail).slice(0,900),rule:run.rule,inspectionPlan:plan?.meta.id,schedule:run.schedule};
 }
-type Answer={overrides:Record<string,InspectionOverride>;claims:InspectionClaim[];accepted:string[]};
+type Answer={overrides:Record<string,InspectionOverride>;claims:InspectionClaim[];accepted:string[];rechecks?:{accepted:string[];claims:RecheckClaim[]}};
 export function startInspectionSync(store:Store,config:LiveConfig,base:string) {
   const credential=resolve(base,"inspection-sync.json");
-  if(!existsSync(credential))return ()=>{};
+  if(!existsSync(credential)) {
+    const db=store.liveDatabase;
+    db.exec("CREATE TABLE IF NOT EXISTS incident_local_station(singleton INTEGER PRIMARY KEY CHECK(singleton=1), actor TEXT, seen INTEGER)");
+    const heartbeat=db.prepare("INSERT OR REPLACE INTO incident_local_station VALUES(1,?,?)");
+    heartbeat.run(config.operator ?? "",Date.now());
+    let members:TeamMembers|undefined, busy=false, stopped=false, lastBeat=Date.now();
+    async function localTick(){
+      if(stopped || busy) return;
+      if(Date.now()-lastBeat>=15000){heartbeat.run(config.operator ?? "",Date.now());lastBeat=Date.now();}
+      if(!members && !existsSync(resolve(teamDirectory(base,config.accountId),"members.sqlite"))) return;
+      if(!hasPendingRecheck(store.load("live"))) return;
+      busy=true;
+      try {
+        const dir=teamDirectory(base,config.accountId);
+        if(!existsSync(resolve(dir,"members.sqlite"))) return;
+        members ??=new TeamMembers(dir);
+        const update=(receipts:RecheckReceipt[])=>store.change("live",s=>processRechecks(s,config,
+          (state,a,actor)=>memberCanRecheck(state,config,members!,a,actor),receipts));
+        const {claims}=update([]);
+        for(const claim of claims) {
+          if(stopped) break;
+          const receipt=await sampleRecheck(config,claim);
+          if(!stopped) update([receipt]);
+        }
+      }catch(error){console.error("本机原单复测等待重试",error instanceof Error?scrub(error.message):"值守错误");}
+      finally{busy=false;if(stopped)members?.db.close();}
+    }
+    const timer=setInterval(()=>void localTick(),5000);timer.unref();
+    return ()=>{stopped=true;clearInterval(timer);if(!busy)members?.db.close();};
+  }
   const {origin,token}=JSON.parse(readFileSync(credential,"utf8"));
   if(new URL(origin).origin!==origin || !origin.startsWith("https://") || !/^[a-f0-9]{64}$/.test(token))throw Error("值守机巡检同步配置无效");
   const db=store.liveDatabase,sent=new Map<string,string>();
   db.exec("CREATE TABLE IF NOT EXISTS inspection_station_outbox(id TEXT PRIMARY KEY,payload TEXT NOT NULL,at INTEGER NOT NULL)");
+  db.exec("CREATE TABLE IF NOT EXISTS incident_recheck_outbox(id TEXT PRIMARY KEY,payload TEXT NOT NULL)");
   let busy=false,stopped=false,lastWarning=0,lastKick=0;
   async function tick(){
     if(busy||stopped)return;busy=true;
@@ -81,7 +114,8 @@ export function startInspectionSync(store:Store,config:LiveConfig,base:string) {
       const runs=s.runs.filter(r=>scope.has(r.project)).map(r=>stationRun(r,plans));
       const updates=runs.filter(r=>sent.get(r.id)!==JSON.stringify(r)).slice(0,80);
       const out=db.prepare("SELECT payload FROM inspection_station_outbox ORDER BY at LIMIT 30").all().map(r=>JSON.parse(String(r.payload)) as InspectionOutcome);
-      const frames=inspectionFrames({plans:plans.map(x=>x.meta),runs:updates,receipts:out});
+      const rechecks=db.prepare("SELECT payload FROM incident_recheck_outbox LIMIT 30").all().map(r=>JSON.parse(String(r.payload)) as RecheckReceipt);
+      const frames=inspectionFrames({plans:plans.map(x=>x.meta),runs:updates,receipts:out,recheckVersion:1,rechecks});
       let answer:Answer|undefined;
       for(const frame of frames){
         const response=await fetch(origin+"/api/station/inspections",{method:"POST",redirect:"error",signal:AbortSignal.timeout(12000),
@@ -94,6 +128,14 @@ export function startInspectionSync(store:Store,config:LiveConfig,base:string) {
       for(const r of updates)sent.set(r.id,JSON.stringify(r));
       const ids=new Set(runs.map(r=>r.id));for(const id of sent.keys())if(!ids.has(id))sent.delete(id);
       for(const id of answer.accepted)db.prepare("DELETE FROM inspection_station_outbox WHERE id=?").run(id);
+      for(const id of answer.rechecks?.accepted ?? []) db.prepare("DELETE FROM incident_recheck_outbox WHERE id=?").run(id);
+      for(const claim of answer.rechecks?.claims ?? []) {
+        if(stopped || !/^[a-f0-9-]{36}$/.test(claim.id)) continue;
+        const pending:RecheckReceipt={id:claim.id,at:Date.now(),status:"待核实",detail:"值守进程中断，未取得本次复测结果。"};
+        if(!db.prepare("INSERT OR IGNORE INTO incident_recheck_outbox VALUES(?,?)").run(claim.id,JSON.stringify(pending)).changes) continue;
+        const receipt=await sampleRecheck(config,claim);
+        db.prepare("UPDATE incident_recheck_outbox SET payload=? WHERE id=?").run(JSON.stringify(receipt),claim.id);
+      }
       const allowed:Record<string,InspectionOverride>={};
       for(const {meta} of plans){
         const o=answer.overrides[meta.id];

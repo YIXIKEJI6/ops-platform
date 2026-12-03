@@ -1,17 +1,21 @@
-import type { Project, Snapshot, Station, Workspace } from "../src/domain/model.ts";
+import { incidentPersonName, type Incident, type Project, type Snapshot, type Station, type Workspace } from "../src/domain/model.ts";
 import { authority, demand, visibleData } from "./access.ts";
 import type { LiveConfig } from "./config.ts";
 import { projectDockerServices } from "./docker-services.ts";
 import { inventoryKey } from "./domain-inventory.ts";
+import { type Job } from "./operations.ts";
 import { attachIncidentGuides, reviewProbeEvidence } from "./incident-guide.ts";
 import { monitoringView } from "./monitoring.ts";
 import { billingProject } from "./monitoring-cloud.ts";
 import { projectRiskRows } from "./risk-scopes.ts";
 import { accept, audit, closeIncident, Problem, resumeIncidentAlerts, reviewIncident, verify } from "./rules.ts";
+import { requestRecheck } from "./member-rechecks.ts";
+import { canNotifyRisk } from "./risk-scopes.ts";
+import { canNotifyMonitoring } from "./monitoring.ts";
 import { actorOf, TeamMembers, type TeamMember } from "./team-members.ts";
 import { prepareHostDirectory, teamSshDiskRule } from "./team-host-directory.ts";
 import { projectTaskReceipts } from "./task-receipts.ts";
-import { memberCertificateJobs, projectCertificateRenewals, requestCertificateRenewal, setCertificateRenewal } from "./team-certificates.ts";
+import { certificateRenewalState, memberCertificateJobs, projectCertificateRenewals, requestCertificateBatch, requestCertificateRenewal, setCertificateRenewal } from "./team-certificates.ts";
 
 export function teamProjects(s: Workspace, original: LiveConfig, additional: Project[]) {
   const published = original.projects.filter(p => authority(s, original, original.operator, p.id, p.id, "view"));
@@ -49,9 +53,38 @@ export function includeArchivedHistory(config:LiveConfig,archived:Project[]) {
       config.roleGrants!.push({member:config.operator,project:p.id,target:p.id,operation});
   }
 }
-export function teamSnapshot(s: Workspace, original: LiveConfig, members: TeamMembers, member: TeamMember, station: Partial<Station> = {}, additional=members.projects(), archived:Project[]=[]): Snapshot {
+export function mayRequestCertificate(s: Workspace, original: LiveConfig, members: TeamMembers, actor: string, job: Job) {
+  const member = actor.startsWith("成员/") ? members.member(actor.slice(3)) : undefined;
+  if (!member) return false;
+  const {config} = teamScope(s,original,members,member);
+  const project = config.projects.find(p => p.id === job.project);
+  return !!project && !!authority(s,config,actor,job.project,job.id,"operate") &&
+    (!!member.admin || (job.certificateOwner ?? project.owner) === actor);
+}
+export function memberCanRecheck(s:Workspace, c:LiveConfig, members:TeamMembers, a:Incident, actor:string) {
+  const member=actor.startsWith("成员/") && members.member(actor.slice(3));
+  if(!member) return false;
+  const {config}=teamScope(s,c,members,member);
+  return !!authority(s,config,actor,a.project,a.target,"view") && !!authority(s,config,actor,a.project,a.target,"operate");
+}
+
+function handoffTarget(s:Workspace,c:LiveConfig,members:TeamMembers,a:Incident,actor:string,localOperator?:string) {
+  if(a.status!=="处理中" || a.assignee!==actor) return;
+  for(const target of [a.owner,a.backup]) {
+    if(target!==actor && target.startsWith("成员/") && memberCanRecheck(s,c,members,a,target))
+      return {kind:"member" as const,target};
+  }
+  if(localOperator && localOperator===c.operator && localOperator!==actor && [a.owner,a.backup].includes(localOperator) &&
+    authority(s,c,localOperator,a.project,a.target,"operate") && authority(s,c,localOperator,a.project,a.target,"view") &&
+    canNotifyRisk(s,c,a,localOperator) && canNotifyMonitoring(s,c,a,localOperator)) return {kind:"station" as const,target:localOperator};
+  return {kind:"queue" as const,target:""};
+}
+export function teamSnapshot(s: Workspace, original: LiveConfig, members: TeamMembers, member: TeamMember, station: Partial<Station> = {}, additional=members.projects(), archived:Project[]=[], localOperator?:string): Snapshot {
   const {config} = teamScope(s,original,members,member,additional);
-  const clocks = s.operationClocks;
+  const certificateState = certificateRenewalState(s);
+  const recentCertificateBatches = s.certificateBatches?.[config.operator]?.map(batch => ({...batch,
+    items:batch.items.filter(item => authority(s,config,config.operator,item.project,item.target,"view")),
+  })).filter(batch => batch.items.length);
   const jobs = memberCertificateJobs(config);
   const canViewJob = (job: typeof jobs[number]) => authority(s, config, config.operator, job.project, job.id, "view");
   const certificateJobs = jobs.filter(canViewJob);
@@ -66,13 +99,19 @@ export function teamSnapshot(s: Workspace, original: LiveConfig, members: TeamMe
   projectTaskReceipts(s, config, () => false);
   // 已删除的团队项目仍可查阅历史，不进入接入表单和项目统计。
   includeArchivedHistory(config,archived);
+  const handoffs=new Map(s.incidents.filter(a=>a.assignee===config.operator).map(a=>
+    [a.id,handoffTarget(s,original,members,a,config.operator,localOperator)]));
   visibleData(s, config);
   attachIncidentGuides(s, config);
   for (const a of s.incidents) {
     a.memberCanHandle = a.canOperate;
     delete a.personalCardPreview;
     if (a.guide) {
-      a.guide.probe = false;
+      const handoff=handoffs.get(a.id);
+      a.handoffTo=handoff?.target;
+      a.handoffKind=handoff?.kind;
+      if (a.memberRecheck && ["等待值守机","值守机已领取"].includes(a.memberRecheck.status) && a.memberRecheck.expires<=Date.now())
+        a.memberRecheck.status="结果未知";
       delete a.guide.manualCertificate;
       delete a.guide.certificateJob;
     }
@@ -80,7 +119,7 @@ export function teamSnapshot(s: Workspace, original: LiveConfig, members: TeamMe
   }
   const ids = new Set(s.projects.map(p => p.id));
   s.resources = s.resources.filter(r => r.module !== "access" && ids.has(r.project));
-  projectCertificateRenewals(s,certificateJobs,clocks,(r,domain,owner)=>{
+  projectCertificateRenewals(s,certificateJobs,certificateState,config,(r,domain,owner)=>{
     const project = config.projects.find(p=>p.id===r.project);
     return !lockedCertificates.has(inventoryKey(r.project, domain)) && !!authority(s,config,config.operator,r.project,r.code,"operate") &&
       (!!member.admin || (owner ?? project?.owner)===config.operator);
@@ -103,26 +142,32 @@ export function teamSnapshot(s: Workspace, original: LiveConfig, members: TeamMe
   const stationView = !!original.projects.length && original.projects.every(p => ids.has(p.id));
   return {mode:"live", monitoring, data:{projects,resources,incidents,runs,series,updated,lastScheduled,sequence,policy,auditPolicy},
     station:{team:true,archivedProjectNames,operator:config.operator,configDir:"值守机",administratorsView:false,ecs:station.ecs ?? "等待值守状态",
+      ...(recentCertificateBatches?.length ? {recentCertificateBatches} : {}),
       since:station.since ?? 0, worker:station.worker ?? 0, cloudWorker:station.cloudWorker, wecom:station.wecom ?? "待核对",phone:station.phone ?? "待核对",
       codex:"成员入口",codexVersion:"",routes:config.routes.filter(r => ids.has(r.project)).length,
       keyMinutes:config.keyMinutes,urgentMinutes:config.urgentMinutes,nextRun:0,accountBound:!!config.accountId,
       watch:stationView ? station.watch : undefined,verification:stationView ? station.verification : undefined,
       jobs:config.jobs?.filter(j => ids.has(j.project)).length ?? 0,probes:config.probes?.filter(p => ids.has(p.project)).length ?? 0}};
 }
-export function teamAction(s: Workspace, original: LiveConfig, members: TeamMembers, member: TeamMember, input: Record<string,unknown>, additional=members.projects()) {
+export function teamAction(s: Workspace, original: LiveConfig, members: TeamMembers, member: TeamMember, input: Record<string,unknown>, additional=members.projects(),localOperator?:string, labelHandoff?:(incident:Incident)=>void) {
   const scope = teamScope(s,original,members,member,additional), {actor,config} = scope;
   if (input.mode !== "live") throw new Problem("成员工作台使用真实数据。",400);
   const now = Date.now();
-  if (input.action === "certificateAutoRenew" || input.action === "certificateRenewNow") {
+  if (input.action === "certificateBatchRenew") {
+    const rows = teamSnapshot(structuredClone(s),original,members,member,{},additional).data.resources;
+    return requestCertificateBatch(s,original,rows,input,actor,now);
+  }
+  if (input.action === "certificateAutoRenew" || input.action === "certificateRenewNow" || input.action === "certificateChannelCheck") {
     if (typeof input.id!=="string" || input.id.length>1200 || typeof input.project!=="string")
       throw new Problem("证书续签设置无效。",400);
     const row = teamSnapshot(structuredClone(s),original,members,member,{},additional).data.resources
       .find(r=>r.id===input.id && r.project===input.project && r.certificateRenewal);
     if (!row) throw new Problem("证书记录已更新，请刷新后重试。",404);
     if (!row.certificateRenewal?.editable) throw new Problem("请由项目负责人或值守管理员操作。",403);
-    if (input.action === "certificateRenewNow") {
-      const message = requestCertificateRenewal(s,original,row,actor,now);
-      audit(s,row.project,"一键续签证书",row.id,actor,row.certificateRenewal.domain+" · "+message,"成员工作台",now);
+    if (input.action !== "certificateAutoRenew") {
+      const check = input.action === "certificateChannelCheck";
+      const message = requestCertificateRenewal(s,original,row,actor,now,check ? "check" : "manual");
+      audit(s,row.project,check ? "核对证书签发通道" : "立即续签证书",row.id,actor,row.certificateRenewal.domain+" · "+message,"成员工作台",now);
       return message;
     }
     if (typeof input.enabled!=="boolean") throw new Problem("证书续签设置无效。",400);
@@ -143,11 +188,33 @@ export function teamAction(s: Workspace, original: LiveConfig, members: TeamMemb
   const a = s.incidents.find(i => i.id === input.id);
   if (!a) throw new Problem("记录不可见。",404);
   scope.need(a.project,"operate",a.target);
-  const projected = teamSnapshot(structuredClone(s), original, members, member,{},additional);
+  const projected = teamSnapshot(structuredClone(s), original, members, member,{},additional,[],localOperator);
   const item = projected.data.incidents.find(i => i.id === a.id);
   if (!item?.memberCanHandle) throw new Problem("没有该告警的处置权限。",403);
   const source = "团队监控 · 已登录成员";
   switch (input.action) {
+    case "recheckIncident":
+      return requestRecheck(s,a,config,actor,input,item.guide!.reviewRevision,now);
+    case "handoffIncident": {
+      const recipient=handoffTarget(s,original,members,a,actor,localOperator);
+      if(!recipient || input.target!==recipient.target || input.revision!==item.guide!.reviewRevision)
+        throw new Problem("接手人、处置授权或告警状态已变化，请刷新后核对。",409);
+      a.assignee=recipient.target;
+      if(recipient.kind==="queue") {
+        a.status="待接手";a.awaitingDispatch=false;
+        a.deadline=now+(a.ackWindowMinutes ?? (a.level==="紧急"?config.urgentMinutes:config.keyMinutes))*60_000;
+      }
+      if(a.memberRecheck && ["等待值守机","值守机已领取"].includes(a.memberRecheck.status))
+        a.memberRecheck.status="已取消";
+      labelHandoff?.(item);
+      const from=incidentPersonName(item,actor);
+      const note=recipient.kind==="queue" ? from+" 已将原单交回待接手队列。" :
+        from+" 已将原单转交给 "+incidentPersonName(item,recipient.target)+" 继续处理。";
+      const title=recipient.kind==="queue" ? "交回待接手" : "转交值守人";
+      a.history.push({at:now,title,detail:note});
+      audit(s,a.project,title,a.id,actor,note,"成员工作台",now);
+      return note;
+    }
     case "claim":
       accept(s,a,actor,now,source,true);
       return "已接手告警";

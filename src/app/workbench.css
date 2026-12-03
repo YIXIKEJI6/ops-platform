@@ -635,6 +635,53 @@ nav a[aria-current="page"] {
 :is(.domain-inventory-table, .service-inventory-table) .record-sub {
   font-family: inherit;
 }
+.certificate-records-panel {
+  container: certificate-records / inline-size;
+  min-width: 0;
+}
+.certificate-toolbar-tools,
+.certificate-filters,
+.certificate-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.certificate-toolbar-tools { flex-wrap: wrap; gap: 8px 16px; }
+.certificate-filters { flex: 1 1 auto; }
+.certificate-batch-actions { flex-wrap: wrap; }
+.certificate-filters > .certificate-search { width: clamp(10rem, 22cqi, 16rem); min-width: 0; }
+.certificate-filters > :last-child { flex: none; }
+.ops-table.bui-table.certificate-inventory-table { table-layout: fixed; }
+.certificate-validity-col { width: 6.75rem; }
+.certificate-expiry-col { width: 11rem; }
+.certificate-channel-col { width: clamp(10rem, 21cqi, 17rem); }
+.certificate-project-col { width: clamp(6.5rem, 10cqi, 10rem); }
+.certificate-recent-col { width: 11rem; }
+.certificate-action-col { width: 8rem; }
+.certificate-inventory-table.bui-table :is(.certificate-name-col, .certificate-channel-col, .certificate-project-col) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.certificate-identity, .certificate-channel { display: grid; gap: 3px; min-width: 0; }
+.certificate-inventory-table .record-sub { font-family: inherit; }
+.certificate-inventory-table time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.certificate-inventory-table .certificate-failure { color: var(--danger); }
+.certificate-inventory-table .certificate-compact-project, .certificate-compact-summary { display: none; }
+@container certificate-records (max-width: 1060px) {
+  .certificate-inventory-table :is(.certificate-project-col, .certificate-recent-col) { display: none; }
+  .certificate-inventory-table .certificate-compact-project { display: block; }
+}
+@container certificate-records (max-width: 720px) {
+  .certificate-toolbar-tools { width: 100%; }
+  .certificate-filters { flex-basis: 100%; }
+  .certificate-filters > .certificate-search { width: auto; flex: 1 1 0; }
+  .certificate-inventory-table :is(.certificate-validity-col, .certificate-expiry-col, .certificate-channel-col) { display: none; }
+  .certificate-compact-summary { display: grid; gap: 4px; margin-top: 3px; }
+  .certificate-inventory-table .certificate-action-col { width: 8rem; vertical-align: top; }
+  .certificate-inventory-table .certificate-row-action { min-height: 2.75rem; }
+}
 .service-coverage {
   margin: 0;
   padding: 0 20px 12px;
@@ -985,6 +1032,42 @@ nav a[aria-current="page"] {
 .detail-section h3 {
   gap: 6px;
   margin-bottom: 9px;
+}
+.certificate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.certificate-result {
+  margin-top: 14px;
+  overflow-wrap: anywhere;
+}
+.certificate-result h4, .certificate-result p {
+  margin: 0 0 6px;
+}
+.certificate-review-list {
+  display: grid;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.certificate-review-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--edge);
+}
+.certificate-review-list small {
+  display: block;
+  margin-top: 3px;
+  color: var(--sub);
+}
+.certificate-fingerprint { font-size: 0.72rem; }
+@media (max-width: 560px) {
+  .certificate-review-list li { grid-template-columns: 1fr; gap: 5px; }
 }
 .detail-section > p,
 .confirm-box p {
@@ -2133,4 +2216,31 @@ nav a[aria-current="page"] {
 @media (max-width: 680px) {
   .ops-table.inspection-table :is(th,td):is(:nth-child(2),:nth-child(3),:nth-child(4),:nth-child(5),:nth-child(6)) { display: none; }
   .ops-table.inspection-table :is(th,td):last-child { display: table-cell; width: 100px; }
+}
+
+/* 在总览、列表和原单上使用相同的对象和主机名称。 */
+.incident-scope { display:grid; gap:5px; min-width:0; color:var(--ink); white-space:normal; overflow-wrap:anywhere; }
+.incident-scope .scope-object,
+.incident-scope .scope-next { line-height:1.55; }
+.scope-object span,
+.scope-next span { color:var(--sub); font-weight:500; margin-inline-end:7px; }
+.scope-object strong { font-weight:600; }
+.scope-locations { display:grid; gap:2px; color:var(--sub); }
+.scope-preview { margin-top:5px; font-size:12px; }
+.scope-next { color:var(--ink); }
+.scope-detail { border-inline-start:2px solid var(--edge); padding:1px 0 1px 11px; margin:9px 0 12px; font-size:14px; }
+.incident-assignee { margin-bottom:10px; color:var(--sub); font-size:13px; }
+.alert-table .row-identity { min-width:0; white-space:normal; }
+.alert-table .record-name { white-space:normal; overflow-wrap:anywhere; }
+.alert-table .scope-preview { max-width:42em; }
+.alert-inline-project { display:none; }
+.response-strategy ol { padding-inline-start:1.5em; gap:7px; }
+.response-strategy li::marker { color:var(--brand); font-weight:600; }
+.response-verdict { padding-top:5px; }
+@media (max-width:630px) {
+  .alert-inline-project { display:block; margin:4px 0; color:var(--sub); font-size:12px; }
+  .alert-table .scope-preview { font-size:12px; }
+  .alert-table .record-name, .alert-table .scope-object strong { font-size:13px; }
+  .scope-detail { padding-inline-start:10px; }
+  .ops-detail .response-strategy { padding-block:12px; }
 }

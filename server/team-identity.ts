@@ -71,9 +71,11 @@ export class TeamIdentity {
     const corp = process.env.OPS_WECOM_CORP_ID ?? "";
     const byLogin = this.members.db.prepare("SELECT wecomName FROM team_bindings WHERE corp=? AND login=?");
     const byUser = this.members.db.prepare("SELECT wecomName FROM team_bindings WHERE corp=? AND userid=?");
+    const localNumber = this.members.db.prepare("SELECT rowid AS id FROM members WHERE login=?");
+    const memberFallbacks = new Map<string,string>();
     const names = new Map<string,string>();
     for (const incident of incidents) {
-      const people = new Set([incident.owner, incident.backup, incident.assignee, incident.review?.actor]);
+      const people = new Set([incident.owner, incident.backup, incident.assignee, incident.handoffTo, incident.manualClosure?.actor, incident.review?.actor]);
       for (const notice of incident.notices) {
         people.add(notice.person);
         people.add(notice.clientReceipt?.actor);
@@ -96,7 +98,17 @@ export class TeamIdentity {
           name = names.get(cacheKey)!;
         }
         if (name) labels.push([actor, name]);
-        else if (member) labels.push([actor, "企微姓名待同步"]);
+        else if (member) {
+          // 扫码自动生成的登录名可能来自企业微信 UserID，只展示工作台成员编号。
+          if (!memberFallbacks.has(actor)) {
+            const login = actor.slice("成员/".length);
+            const number = login.startsWith("wx-") && localNumber.get(login)?.id;
+            const label = login.startsWith("wx-")
+              ? "成员 #" + (number || createHash("sha256").update(actor).digest("hex").slice(0, 12)) : actor;
+            memberFallbacks.set(actor, label);
+          }
+          labels.push([actor, memberFallbacks.get(actor)!]);
+        }
         else if (actor === "本人") labels.push([actor, "项目值守人（姓名待核实）"]);
       }
       if (labels.length) incident.displayNames = Object.fromEntries(labels);

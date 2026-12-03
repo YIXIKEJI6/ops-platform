@@ -4,7 +4,7 @@
 
 ## 安装与普通详情
 
-本项目已包含组件源码。宿主使用 React 19、Tailwind CSS v4、`@/*` 源码别名和全局样式。
+通过技能安装器安装 `lii/detail-sheet`；完整演示安装 `example/detail-sheet`。宿主需要 React 19、Tailwind CSS v4、`@/*` 源码别名，以及安装输出中的官方全局样式。
 
 ```tsx
 import { DetailSheet } from "@/components/lii/detail-sheet/detail-sheet";
@@ -72,8 +72,10 @@ Tab 的 `id` 与 TabPanel 的 `id` 必须对应。标签切换的内容与数据
 
 ## 依赖、焦点与范围
 
-组件复用项目里的 Drawer、Tabs、Button、样式工具和 `@remixicon/react`。Drawer 的焦点与方向行为由 React Aria 和应用的方向上下文提供。
+同目录 `component.json` 声明 `boardui/globals`、`drawer`、`tabs`、`button`、`cx` 及 `@remixicon/react`；Drawer、Modal、React Aria 和方向上下文的传递依赖由安装器闭包提供。
 
 打开后的焦点约束、Escape 和关闭后的焦点归还使用官方 Drawer / React Aria。示例通过有焦点的按钮触发 `setOpen(true)`，关闭后回到该按钮；若业务入口被卸载，调用方应提供仍存在且合理的后续焦点目标。
 
 组件不创建 AppShell 或 AppearanceProvider，不包含任何算力业务依赖、网络请求或业务状态规则。宿主复用现有唯一外壳与外观 Provider。涉及不可关闭的任务时，由业务明确传入关闭策略。
+
+当前为候选资产。本轮隔离安装、类型检查、生产构建与浏览器自验的证据位于项目 `boardui-lii-workspace/iteration-remediation-20261117/composition-worker/`；公共索引集成与独立验收由总控收口。可安装演示位于 `@/examples/detail-sheet/demo`，覆盖普通详情、受控标签和内存事件。

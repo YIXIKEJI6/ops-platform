@@ -1,5 +1,5 @@
 import { createServer as https } from "node:https";
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer as http, type IncomingMessage, type ServerResponse } from "node:http";
 import { BlockList, isIP, isIPv4 } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -13,15 +13,16 @@ import { accountStore } from "./db.ts";
 import { readConfig, type LiveConfig } from "./config.ts";
 import { authority } from "./access.ts";
 import { actorOf, nameField, teamDirectory, TeamMembers, type TeamMember } from "./team-members.ts";
-import { addTeamHost, checkNewHost, credentialBinding, passwordReading, recordTeamSample, targetInfo, teamCollector, trustedHostKey } from "./team-hosts.ts";
+import { addTeamHost, checkNewHost, credentialBinding, passwordReading, recordTeamSample, reconcileHostRegistrations, requireUniqueEnabledHost, targetInfo, teamCollector, trustedHostKey } from "./team-hosts.ts";
 import { teamInventorySummary } from "./team-host-inventory.ts";
-import { teamAction, teamProjects, teamScope, teamSnapshot } from "./team-workspace.ts";
+import { mayRequestCertificate, teamAction, teamProjects, teamScope, teamSnapshot } from "./team-workspace.ts";
 import { inputPassword, PasswordHosts, type PasswordTransport } from "./team-password-host.ts";
 import { isManagedHost } from "../src/domain/host-observation.ts";
 import { currentProjectIds } from "./team-directory.ts";
 import { memberHostCards, prepareHostDirectory } from "./team-host-directory.ts";
 import { TeamCloud } from "./team-cloud.ts";
 import { authorizeStation, changeInspection, executeCloudInspections, inspectionProjects, projectInspections, receiveStation } from "./team-inspections.ts";
+import { localStationOperator } from "./member-rechecks.ts";
 import { stationTransfers } from "./inspection-transfer.ts";
 import { hostRemoval } from "./team-removal.ts";
 import { TeamIdentity } from "./team-identity.ts";
@@ -31,7 +32,7 @@ import { mergeTeamAudit, withMemberOperation } from "./team-audit.ts";
 import { channelConfig } from "./channels.ts";
 import { auditDays } from "./audit-policy.ts";
 import { audit, Problem, scrub } from "./rules.ts";
-import type { Resource, Station } from "../src/domain/model.ts";
+import type { Resource, Snapshot, Station, Workspace } from "../src/domain/model.ts";
 import { memberOverviewPath, type WecomScanStatus } from "../src/domain/wecom-scan.ts";
 import { certificateRecipient, memberCertificateJobs, runCertificateRenewals } from "./team-certificates.ts";
 
@@ -44,12 +45,29 @@ const operations:Record<string,string> = {
   "/api/team/sources":"接入云账号","/api/team/sources/connect":"接入云账号","/api/team/sources/authorize":"授权阿里云接入",
   "/api/team/wecom/start":"申请企微身份核验","/api/team/wecom/confirm":"绑定企业微信"
 };
-const memberActions:Record<string,string> = {claim:"接手告警",reviewIncident:"核实告警",closeIncident:"手动关闭告警",verify:"复核恢复",resumeIncidentAlerts:"恢复告警提醒",
-  recordRead:"查阅记录",memberWecomNotifications:"设置本人企微告警",certificateAutoRenew:"设置证书自动续签",certificateRenewNow:"一键续签证书"};
+const memberActions:Record<string,string> = {recheckIncident:"申请原单复测",handoffIncident:"转交值守人",claim:"接手告警",reviewIncident:"核实告警",closeIncident:"手动关闭告警",verify:"复核恢复",resumeIncidentAlerts:"恢复告警提醒",
+  recordRead:"查阅记录",memberWecomNotifications:"设置本人企微告警",certificateAutoRenew:"设置证书自动续签",certificateRenewNow:"立即续签证书",
+  certificateChannelCheck:"核对证书签发通道",certificateBatchRenew:"批量续签检查"};
 const legacyLoginPaths = new Set(["/api/team/login","/api/team/wecom/login/start","/api/team/wecom/login/confirm",
   "/api/team/wecom/start","/api/team/wecom/confirm"]);
 const mime: Record<string,string> = {".js":"application/javascript", ".css":"text/css", ".woff2":"font/woff2", ".svg":"image/svg+xml", ".png":"image/png",".ico":"image/x-icon"};
 const gzipBody = promisify(gzip);
+
+const snapshotSections = ["resources","incidents","series","runs"] as const;
+
+function snapshotDelta(snapshot: Snapshot, token: string, scope: string, known: string[]) {
+  const data: Partial<Workspace> = {...snapshot.data};
+  const digests = snapshotSections.map((key,index)=>{
+    // 摘要仅匹配同一会话当前有权查看的这一版数据。
+    const digest = createHmac("sha256",token).update(scope).update("\0"+key+"\0")
+      .update(JSON.stringify(snapshot.data[key])).digest("base64url");
+    if (digest === known[index]) delete data[key];
+    return digest;
+  });
+  return {snapshot:{...snapshot,data},digests};
+}
+
+const hashedChunk = /^\/_next\/static\/chunks\/(?:(?:turbopack-)?(?=[a-z0-9_-]*[0-9])[a-z0-9_-]{13}|(?:[a-z0-9_.-]+[-.])?[0-9a-f]{8,64})\.(?:js|css)$/i;
 
 function acceptsGzip(header: string | undefined) {
   const qualities = new Map<string, number>();
@@ -103,6 +121,7 @@ export function buildTeamServer(opts: Settings) {
   const projects = () => teamProjects(store.load("live"),originals(),members.projects());
   const passwords = new PasswordHosts(dir,store.liveDatabase,localTest ? opts.passwordTransport : undefined);
   const removals = hostRemoval(store,dir);
+  reconcileHostRegistrations(store);
   const collect = teamCollector(dir,store,projects,passwords);
   function collectDueHosts() {
     const now = Date.now();
@@ -151,7 +170,7 @@ export function buildTeamServer(opts: Settings) {
     if (!closing && !inspecting) inspecting=(async()=>{
       for (const {id} of sources()) {
         if (closing) break;
-        await executeCloudInspections(selected(id),dir,passwords);
+        await executeCloudInspections(selected(id),id==="station" ? collect : undefined);
       }
     })().finally(()=>{inspecting=undefined;});
     return inspecting;
@@ -160,10 +179,12 @@ export function buildTeamServer(opts: Settings) {
     if (!closing && !renewing) {
       renewing=(async()=>{
         const config=originals();
-        if (!memberCertificateJobs(config).length) return;
-        const available=teamProjects(store.load("live"),config,members.projects());
+        const state = store.load("live");
+        if (!memberCertificateJobs(config).length && !Object.keys(state.certificateRenewalRequests ?? {}).length) return;
+        const available=teamProjects(state,config,members.projects());
         await runCertificateRenewals(store,{...config,projects:available},()=>closing,
-          (project,job)=>certificateRecipient(project,config,identity,job));
+          (project,job)=>certificateRecipient(project,config,identity,job),
+          (workspace,job,actor)=>mayRequestCertificate(workspace,originals(),members,actor,job));
       })().finally(()=>{renewing=undefined;});
     }
     return renewing;
@@ -302,7 +323,7 @@ export function buildTeamServer(opts: Settings) {
         if (req.method!=="POST" || url.search || req.headers.origin || req.headers.cookie) throw new Problem("仅允许已配对值守机同步。",403);
         authorizeStation(base,req.headers.authorization);
         const body=readStationReport(await jsonBody(req,512*1024));
-        return json(body ? receiveStation(selected("station"),body) : {partial:true});
+        return json(body ? receiveStation(selected("station"),body,members) : {partial:true});
       }
       if (path===scanCallback && req.method==="GET") {
         let next=memberOverviewPath;
@@ -353,7 +374,18 @@ export function buildTeamServer(opts: Settings) {
         if (path === "/api/state") {
           if (!member) throw new Problem("请先登录。",401);
           if (url.searchParams.get("mode") !== "live") throw new Problem("成员工作台使用真实数据。",400);
-          const stateJSON = (data: unknown) => sendCompressible("application/json; charset=utf-8", JSON.stringify(data));
+          const packed = url.searchParams.get("transfer") === "gzip-v1";
+          const known = packed ? url.searchParams.get("known") : null;
+          if (known !== null && (known.length !== 175 || url.searchParams.getAll("known").length !== 1 ||
+              !/^[A-Za-z0-9_-]{43}(?:\.[A-Za-z0-9_-]{43}){3}$/.test(known)))
+            throw new Problem("快照摘要格式无效。",400);
+          const stateJSON = async (data: unknown) => {
+            const body = JSON.stringify(data);
+            if (!packed) return sendCompressible("application/json; charset=utf-8",body);
+            const bytes = await gzipBody(body,{level:4});
+            res.setHeader("Content-Length",bytes.length);
+            return send(200,"application/vnd.yunxun.snapshot+gzip",bytes);
+          };
           const view=url.searchParams.get("view"), search=view==="search";
           const record=url.searchParams.get("record")?.slice(0,240);
           const term=search ? record?.trim().toLowerCase() : undefined;
@@ -363,7 +395,7 @@ export function buildTeamServer(opts: Settings) {
             {ecs:accounts.find(a=>a.id===source.id)!.regions.map(r=>r.region+" · "+r.status).join("，")};
           const raw=source.store.load("live"), tasks=view==="tasks" || search;
           const used=currentProjectIds(raw,source.config,inspectionProjects(source));
-          const data=teamSnapshot(tasks ? structuredClone(raw) : raw,source.config,members,member,{...status,cloudWorker},source.extra,source.id==="station" ? members.projects(true) : []);
+          const data=teamSnapshot(tasks ? structuredClone(raw) : raw,source.config,members,member,{...status,cloudWorker},source.extra,source.id==="station" ? members.projects(true) : [],localStationOperator(source.store.liveDatabase));
           identity.projectIncidentNames(data.data.incidents,source.config);
           data.station.sourceId=source.id;
           data.station.memberWecom=identity.notificationState(member.login);
@@ -389,7 +421,10 @@ export function buildTeamServer(opts: Settings) {
           // 各页面共用在用目录，已收起的项目名仍供历史记录展示和搜索。
           for (const p of data.data.projects) if (!used.has(p.id)) data.station.archivedProjectNames![p.id]=p.name;
           data.data.projects=data.data.projects.filter(p=>used.has(p.id));
-          return await stateJSON(data);
+          if (!packed) return await stateJSON(data);
+          const scope = JSON.stringify([member.login,member.admin,"live",source.id,
+            view==="tasks" || view==="audit" ? view : "",view==="tasks" ? record ?? "" : ""]);
+          return await stateJSON(snapshotDelta(data,token,scope,known?.split(".") ?? []));
         }
         if (!member && (path === "/features.md" || publicEntry && path === "/guide.md")) throw new Problem("请先登录。",401);
         if (path === "/guide.md" || path === "/features.md") return send(200,"text/plain; charset=utf-8",await readFile(resolve("server/team-docs",path.slice(1))));
@@ -409,6 +444,7 @@ export function buildTeamServer(opts: Settings) {
           if (file.startsWith(resolve("out") + sep)) {
             const data = await readFile(file).catch(() => {throw new Problem("文件不存在。",404);});
             const ext = extname(file);
+            if (hashedChunk.test(path)) res.setHeader("Cache-Control","public, max-age=31536000, immutable");
             if (ext === ".js" || ext === ".css") return await sendCompressible(mime[ext],data);
             return send(200,mime[ext],data);
           }
@@ -530,14 +566,15 @@ export function buildTeamServer(opts: Settings) {
         const source=selected(input.source);
         auditSource=source.id;
         const message=source.store.change("live",s=>{
-          const result=withMemberOperation(s,operation,actorOf(member),()=>teamAction(s,source.config,members,member,input,source.extra));
+          const result=withMemberOperation(s,operation,actorOf(member),()=>teamAction(s,source.config,members,member,input,source.extra,localStationOperator(source.store.liveDatabase),
+            incident=>identity.projectIncidentNames([incident],source.config)));
           const objects=input.action==="recordRead" ? s.resources : s.incidents;
-          auditProject=actionKey==="certificateAutoRenew" || actionKey==="certificateRenewNow"
-            ? String(input.project) : objects.find(row=>row.id===input.id)?.project;
+          auditProject=["certificateAutoRenew","certificateRenewNow","certificateChannelCheck","certificateBatchRenew"].includes(actionKey)
+            ? (typeof input.project === "string" ? input.project || undefined : undefined) : objects.find(row=>row.id===input.id)?.project;
           return result;
         });
-        if (actionKey==="certificateRenewNow") void renewCertificates()?.catch(()=>{});
-        return json({message});
+        if (["certificateRenewNow","certificateChannelCheck","certificateBatchRenew"].includes(actionKey)) void renewCertificates()?.catch(()=>{});
+        return json(typeof message === "string" ? {message} : message);
       }
       if (path === "/api/team/refresh") {
         if (input.project !== undefined && (typeof input.project !== "string" || input.project.length > 200)) throw new Problem("项目编号无效。");
@@ -623,9 +660,7 @@ export function buildTeamServer(opts: Settings) {
             if (!row?.teamHost || (existing && (!maintains(member,row) || (row.teamHost.generation ?? 0)!==generation)))
               throw new Problem("主机配置已变化，请刷新后再试。",409);
             if (existing) {
-              if (s.resources.some(peer=>peer.id!==row.id && peer.project===project && peer.teamHost?.enabled &&
-                  peer.teamHost.address===endpoint.address && peer.teamHost.port===endpoint.port))
-                throw new Problem("同一主机已有启用的采集登记。",409);
+              requireUniqueEnabledHost(s,row);
               row.teamHost.hostKey=key; row.teamHost.platform=platform; row.teamHost.generation=generation+1;
               audit(s,project,"更新 SSH 密码",row.id,scope.actor,row.name,"接入人或值守管理员");
             }
@@ -639,12 +674,12 @@ export function buildTeamServer(opts: Settings) {
         return json({id,message:(existing ? "密码已更新，已读取最新指标。" : "已接入并取得首笔读数，每两分钟采集一次。")+summary});
       }
       if (path === "/api/team/sample") {
-        const summary = await collect(String(input.id),(s,r) => {
+        const receipt = await collect(String(input.id),(s,r) => {
           teamScope(s,originals(),members,member).need(r.project,"operate",r.code);
           auditSource="station";auditProject=r.project;
           if (!maintains(member,r)) throw new Problem("请由接入人或值守管理员维护这台主机。",403);
         });
-        return json({message:"已取得本次读数，后续按主机计划采集。"+(summary ?? "")});
+        return json({message:"已取得本次读数，后续按主机计划采集。"+(receipt?.summary ?? "")});
       }
       if (path === "/api/team/pause") {
         store.change("live",s => {

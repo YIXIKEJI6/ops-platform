@@ -134,12 +134,14 @@ export function RecordTable({
   rows,
   open,
   className,
+  columnClasses,
 }: {
   label: string;
   headings: string[];
   rows: DataRow[];
   open?: (id: string) => void;
   className?: string;
+  columnClasses?: readonly string[];
 }) {
   return (
     <Table
@@ -151,7 +153,7 @@ export function RecordTable({
     >
       <TableHeader>
         {headings.map((name, i) => (
-          <TableColumn key={name} id={name} isRowHeader={i === 0}>
+          <TableColumn key={name} id={name} isRowHeader={i === 0} className={columnClasses?.[i]}>
             {name}
           </TableColumn>
         ))}
@@ -160,7 +162,7 @@ export function RecordTable({
         {rows.map((row) => (
           <TableRow key={row.id} id={row.id} textValue={row.label}>
             {row.cells.map((cell, i) => (
-              <TableCell key={headings[i]}>{cell}</TableCell>
+              <TableCell key={headings[i]} className={columnClasses?.[i]}>{cell}</TableCell>
             ))}
           </TableRow>
         ))}

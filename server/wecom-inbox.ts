@@ -1,10 +1,9 @@
 import { incidentClosure, isActiveIncident, type Incident, type Notice, type Workspace } from "../src/domain/model.ts";
-import { incidentLocationLines } from "../src/domain/incident-location.ts";
-import { authority } from "./access.ts";
+import { authority, visibleData } from "./access.ts";
 import { personalChannelAllowed } from "./channels.ts";
 import type { LiveConfig } from "./config.ts";
 import { canNotifyRisk } from "./risk-scopes.ts";
-import { memberFingerprint } from "./wecom-plan.ts";
+import { memberFingerprint, noticeSubject, recipientConfig } from "./wecom-plan.ts";
 import { canNotifyMonitoring } from "./monitoring.ts";
 
 export function wecomParticipant(s: Workspace, c: LiveConfig, a: Incident, actor: string, now: number) {
@@ -20,6 +19,16 @@ export function personalAlerts(s: Workspace, c: LiveConfig, actor: string, now: 
     .sort((a, b) => Number(b.level === "紧急") - Number(a.level === "紧急") || b.last - a.last || a.id.localeCompare(b.id));
 }
 
+/** 清单沿用实际待接手权限，显示内容取该收件人的资产视图。 */
+export function projectedPersonalAlerts(s: Workspace, c: LiveConfig, actor: string, now: number, existingView?: Workspace) {
+  const rows = personalAlerts(s, c, actor, now);
+  if (!rows.length) return [];
+  const view = existingView ?? structuredClone(s);
+  if (!existingView) visibleData(view, recipientConfig(c, actor));
+  const byId = new Map(view.incidents.map(a => [a.id, a]));
+  return rows.flatMap(row => byId.get(row.id) ?? []);
+}
+
 const beijingTime = (at: number) => new Date(at).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false});
 const short = (v: string, max: number) => v.length > max ? v.slice(0, max - 1) + "…" : v;
 const pageSize = 4;
@@ -32,7 +41,7 @@ export function inboxText(rows: Incident[], now: number, requestedPage = 1, canQ
     "我的活动告警 " + rows.length + " 条（待接手 " + waiting + "，处理中 " + (rows.length - waiting) + "）",
     "截至 " + beijingTime(now) + "（北京时间）",
     ...rows.slice(first, first + pageSize).map((a, i) => (first + i + 1) + ". " + a.id + " · " + a.level + " · " + a.status +
-      " · " + short(a.target, 36) + " · " + short(a.monitoring ? a.title : a.rule, 26)),
+      " · " + short(a.location?.projectName || a.project, 24) + " · " + short(a.location?.domain || a.location?.objectName || a.target, 48) + " · " + short(a.monitoring ? a.title : a.rule, 26)),
   ];
   if (pages > 1) lines.push("第 " + page + "/" + pages + " 页" +
     (canQuery && page < pages ? "，回复「我的告警 " + (page + 1) + "」看下一页。" : ""));
@@ -67,18 +76,19 @@ export function validClosure(a: Incident, n: Notice) {
 export function closureText(a: Incident, c: LiveConfig, rows: Incident[], now: number, canQuery: boolean) {
   const r = incidentClosure(a)!;
   const review = a.review;
+  const subject=noticeSubject(a,c);
   const policy = a.manualClosure ? "后台继续巡检，后续异常仍会提醒。" :
     review?.resumedAt ? "告警规则已重新启用，后续异常继续提醒。" :
     review?.outcome === "待上线" ? "继续巡检。首次验证上线正常后，后续异常会再次提醒。" :
     review?.mute ? "已停止同一对象的同类误报提醒，其他故障继续告警。" : "核实记录已保留，后台继续巡检。";
   return [
-    "【告警已解除】" + a.id + " · " + short(c.projects.find((p) => p.id === a.project)?.name ?? a.project, 36),
-    "对象　" + short(a.target, 64),
-    ...incidentLocationLines(a),
+    "【告警已解除】" + a.id + " · " + short(subject.project, 36),
+    "对象　" + short(subject.object, 100),
+    subject.first && short(subject.first, 110),
     "关闭结论　" + (a.manualClosure ? "手动关闭" + (review ? " · 原核实结论为" + review.outcome : "") : review?.outcome),
     "处理人　" + short(r.actor, 28) + " · " + beijingTime(r.at) + "（北京时间）",
     r.note ? (a.manualClosure ? "关闭原因　" : "核实说明　") + short(r.note, 80) : false,
     policy, "", inboxText(rows, now, 1, canQuery),
     canQuery && "回复「我的告警」可查询最新清单。",
-  ].filter((v) => v !== false).join("\n");
+  ].filter(v => v !== false && v !== undefined).join("\n");
 }

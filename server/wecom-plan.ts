@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isActiveIncident, type Incident, type IncidentGuide, type Notice } from "../src/domain/model.ts";
 import { certificateNextStep } from "../src/domain/certificate-action.ts";
-import { incidentLocationLines } from "../src/domain/incident-location.ts";
+import { incidentContext, incidentLocationLines } from "../src/domain/incident-location.ts";
 import type { LiveConfig } from "./config.ts";
 import { incidentGuide } from "./incident-guide.ts";
 
@@ -38,13 +38,60 @@ function instructions(a: Incident, guide: IncidentGuide) {
       ? ["核对登记的请求路径、预期响应和这次实际结果。", "修正入口或巡检配置后，复测同一请求。"]
       : ["核对该地址的 DNS、端口监听和探针连通性。", "处理后复测同一入口。"] };
   }
-  return { advice: guide.strategy, steps: guide.steps.length ? guide.steps :
-    ["按告警对象和异常时间核对源记录，确认影响范围。", "处理后取得同一对象的新观测，核对恢复条件。"] };
+  return { advice: guide.strategy, steps: guide.steps };
 }
 
 export function wecomPlan(a: Incident, guide: IncidentGuide) {
   const {advice, steps} = instructions(a, guide);
   return ["建议　" + advice, ...steps.map((step, i) => (i + 1) + ". " + step)].join("\n");
+}
+
+const shorten = (value: string, limit: number) => value.length > limit ? value.slice(0, limit - 1) + "…" : value;
+
+export function noticeSubject(a: Incident, c: LiveConfig) {
+  const context = incidentContext(a);
+  const project = a.location?.projectName || c.projects.find(p => p.id === a.project)?.name || a.project;
+  const object = context.domain || context.object;
+  const location = a.location;
+  const direct = location?.hosts.filter(h => h.sources.some(s => s === "监控对象" || s === "服务或采集绑定")) ?? [];
+  const sites = location?.hosts.filter(h => h.sources.some(s => s.includes("站点配置"))) ?? [];
+  const matches = direct.length ? direct : sites;
+  const host = matches.length === 1 ? matches[0] : undefined;
+  const address = host?.addresses.find(v => v.label.includes("公网")) ?? host?.addresses[0];
+  const shortName = host?.name.startsWith(project + " · ") ? host.name.slice(project.length + 3) : host?.name;
+  const role = direct.length ? "监控主机" : host?.sources.find(s => s.includes("站点配置")) || "站点配置";
+  const issuer = location?.entries.find(e => e.role === "issuer" || e.label.startsWith("签发执行器"));
+  const sameIssuer = !!issuer && !!host && !issuer.ambiguous && host.addresses.some(v => v.ip === issuer.value);
+  const first = host ? [shorten(shortName!, 25), address?.ip].filter(Boolean).join(" ") + "（" + role + "）" :
+    matches.length > 1 ? matches.length + " 台主机有" + (direct.length ? "监控绑定" : "站点配置") :
+    context.deployment[0] || context.issuer[0] || context.observed[0] || context.unknown[0];
+  if (!location?.certificate) return {project, object, first, lines: incidentLocationLines(a)};
+
+  const otherAddresses = host?.addresses.filter(v => v !== address).map(v => v.label + " " + v.ip) ?? [];
+  const details = [
+    ...(!host ? context.siteHosts : []),
+    ...otherAddresses,
+    ...(sameIssuer ? ["同一主机执行签发"] : context.issuer),
+    ...context.deployment,
+    ...location.entries.filter(e => e.role === "observed").map(e => {
+      // 本机握手已由签发执行器定位，无须在一条卡片中重复相同的主机名与地址。
+      const local = sameIssuer && /^(签发执行器本机 · \d+ 端口)(?: · |$)/.exec(e.value);
+      return e.label + " " + (local ? local[1] : e.value);
+    }),
+    ...context.unknown,
+  ];
+  return {project, object, first, lines: [...new Set(details)].filter(line => line !== first)};
+}
+
+export function wecomTextPlan(a: Incident, c: LiveConfig, guide: IncidentGuide, stage: string, link?: string) {
+  const {project, object, first, lines} = noticeSubject(a, c);
+  const {advice, steps} = instructions(a, guide);
+  // 把原单入口和恢复条件放在可选步骤之前，超长观测也能保留处置入口。
+  return [shorten(project, 48) + " · " + shorten(object, 160), first && shorten(first, 110),
+    a.id + " · " + stage + " · " + shorten(guide.headline, 60),
+    "建议　" + shorten(advice, 120), "恢复条件　" + shorten(guide.recovery, 120), link && "查看原单　" + link,
+    "本次观测　" + shorten(guide.cause, 140), ...steps.map((step, i) => (i + 1) + ". " + step),
+    ...(a.location?.certificate ? lines.slice(0, 4).map(line => shorten(line, 100)) : [])].filter(Boolean).join("\n");
 }
 
 export function wecomIncidentCard(a: Incident, n: Delivery, c: LiveConfig, verified = false, activeCount?: number, memberUrl?: string) {
@@ -62,15 +109,18 @@ export function wecomIncidentCard(a: Incident, n: Delivery, c: LiveConfig, verif
   const hint = memberUrl ? "打开云巡原单查看最新进度或接手。" : verified && canHandle ? (a.status === "待接手" ? "可直接点「接手告警」，也可回复「接手 " + a.id + "」。" : "点下方按钮处理，结果回到此对话。") :
     verified && eligible ? "回复「方案 " + a.id + "」可查最新进度。" :
     !verified && canHandle ? "当前可在企微读方案。登记处置请用" + location + "，企微操作回调待接通。" : "当前处理进度可在" + location + "查看。";
-  const evidence = [...incidentLocationLines(a), (a.monitoring ? "" : "实测　") + guide.cause, "恢复条件　" + guide.recovery,
-    n.stage !== "恢复回执" && n.context].filter(Boolean).join("\n");
+  const subject=noticeSubject(a,c);
+  const evidence = [(a.monitoring ? "" : "实测　") + shorten(guide.cause, 200), "恢复条件　" + shorten(guide.recovery, 160),
+    ...subject.lines.slice(0, 5).map(line => shorten(line, 140)),
+    n.stage !== "恢复回执" && n.context && shorten(n.context, 100)].filter(Boolean).join("\n");
   const cloud = a.monitoring?.metric === "renewal" ? {type: 1, title: "打开续费页面", url: "https://billing-cost.console.aliyun.com/renew/manual"}
     : a.monitoring?.metric === "balance" || a.monitoring?.metric === "arrears"
       ? {type: 1, title: "打开资金账户", url: "https://billing-cost.console.aliyun.com/fortune/billing-account"}
       : undefined;
   const card = {
-    source: {desc: "云巡 · " + (c.projects.find((p) => p.id === a.project)?.name || a.project)},
-    main_title: {title: (n.stage === "恢复回执" ? "已恢复 · " + a.title : a.level + " · " + guide.headline).slice(0, 64), desc: a.target + " · " + a.id + " · " + n.stage},
+    source: {desc: "云巡运维"},
+    main_title: {title: ((n.stage === "恢复回执" ? "已恢复" : a.level) + " · " + subject.project + " · " + guide.headline).slice(0, 64),
+      desc: shorten(subject.object, 100) + " · " + (subject.first ? shorten(subject.first, 100) + " · " : "") + a.id + " · " + n.stage},
     quote_area: {type: 0, title: "判断依据", quote_text: evidence},
     sub_title_text: wecomPlan(a, guide) + "\n" + hint,
     ...(activeCount !== undefined && {horizontal_content_list: [{keyname: "我的活动告警", value: activeCount + " 条（发卡时）"}]}),
@@ -90,7 +140,7 @@ export function wecomIncidentCard(a: Incident, n: Delivery, c: LiveConfig, verif
 
 export function wecomPreview(card: ReturnType<typeof wecomIncidentCard>) {
   const count = card.horizontal_content_list?.[0];
-  return {title: card.main_title.title, body: card.sub_title_text + "\n\n" + card.quote_area.quote_text + (count ? "\n" + count.keyname + "　" + count.value : ""),
+  return {title: card.main_title.title, body: card.main_title.desc+"\n"+card.sub_title_text + "\n\n" + card.quote_area.quote_text + (count ? "\n" + count.keyname + "　" + count.value : ""),
     button: card.card_type === "button_interaction"
       ? [...card.button_list.map((b) => b.text), ...(card.jump_list ?? []).map((b) => b.title)].join(" · ")
       : card.jump_list.map((b) => b.title).join(" · ")};

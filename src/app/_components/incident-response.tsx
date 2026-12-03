@@ -8,7 +8,7 @@ import { certificateActions, certificateNextStep } from "@/domain/certificate-ac
 import { dateTime, type IncidentEntry, type Send } from "./catalog";
 import { Segments } from "./pieces";
 
-type Decision = { kind: "probe" | "manual" | IncidentEntry; revision: string };
+type Decision = { kind: "probe" | "manual" | "handoff" | IncidentEntry; revision: string; requestId?:string; target?:string };
 type Props = {
   a: Incident;
   entry?: IncidentEntry;
@@ -28,9 +28,10 @@ const reviewEffects: Record<IncidentReviewOutcome, string> = {
 function ReviewForm({ a, revision, closeOnly, busy, send, cancel }: Pick<Props, "a" | "busy" | "send"> & {
   revision: string; closeOnly: boolean; cancel: () => void;
 }) {
-  const [outcome, setOutcome] = useState<IncidentReviewOutcome>(a.guide?.reviewDomainBinding ? "待上线" : "确认故障");
+  const registered = a.guide?.registeredProbe ?? a.guide?.probe;
+  const [outcome, setOutcome] = useState<IncidentReviewOutcome>(registered && a.guide?.reviewDomainBinding ? "待上线" : "确认故障");
   const [note, setNote] = useState("");
-  const choices: IncidentReviewOutcome[] = a.guide?.probe ? ["待上线", "误报", "确认故障"] : ["误报", "确认故障"];
+  const choices: IncidentReviewOutcome[] = registered ? ["待上线", "误报", "确认故障"] : ["误报", "确认故障"];
   const falsePositive = !closeOnly && outcome === "误报";
   const reasonRequired = closeOnly || falsePositive;
   const stale = revision !== a.guide?.reviewRevision;
@@ -82,23 +83,29 @@ export function IncidentResponse({
   const canReview = !!g && mayAct && (a.status === "待接手" || owned);
   const certificate = certificateNextStep(a, g);
   const reviewing = decision?.kind === "review" || decision?.kind === "close";
-  const current = decision && !reviewing && owned && decision.revision === g?.revision &&
-    (decision.kind === "manual" ? certificate?.kind === "manual" : g?.probe);
+  const requested=!!a.memberRecheck && ["等待值守机","值守机已领取"].includes(a.memberRecheck.status) && a.memberRecheck.expires>Date.now();
+  const member=!!a.memberCanHandle;
+  const recipientLabel=incidentPersonName(a,a.handoffTo ?? "");
+  const handoffLabel=a.handoffKind==="queue" ? "交回待接手" : "转交给 "+recipientLabel;
+  const revisionFor=(kind:Decision["kind"])=>kind==="review" || kind==="close" || kind==="handoff" || kind==="probe" && member ? g?.reviewRevision : g?.revision;
+  const current = decision && !reviewing && owned && decision.revision === revisionFor(decision.kind) &&
+    (decision.kind === "manual" ? certificate?.kind === "manual" : decision.kind === "handoff" ? !!a.handoffKind && decision.target===a.handoffTo : g?.probe);
   function choose(kind: Decision["kind"]) {
-    if (g) setDecision({ kind, revision: kind === "review" || kind === "close" ? g.reviewRevision : g.revision });
+    const revision=revisionFor(kind);
+    if (revision) setDecision({kind,revision,...(kind==="handoff" ? {target:a.handoffTo} : {}),...(kind==="probe" && member ? {requestId:crypto.randomUUID()} : {})});
   }
   async function confirm() {
     if (!decision || !current) return;
     const done = await send(
-      decision.kind === "probe" ? "recheckIncident" : "adoptCertificatePlan",
-      { id: a.id, revision: decision.revision },
+      decision.kind === "probe" ? "recheckIncident" : decision.kind === "handoff" ? "handoffIncident" : "adoptCertificatePlan",
+      { id: a.id, revision: decision.revision, requestId:decision.requestId, ...(decision.kind==="handoff" ? {target:decision.target} : {}) },
     );
     if (done) setDecision(null);
   }
   return (
     <div className="incident-response">
       <section className="response-evidence">
-        <h3>{a.status === "已恢复" ? "恢复证据" : g?.reviewDomainBinding || a.status === "已解除" ? "巡检发现" : "故障原因"}</h3>
+        <h3>{a.status === "已恢复" ? "恢复证据" : "异常观测"}</h3>
         <p>{g?.cause || latest?.detail || "等待有效观测。"}</p>
         {latest && (
           <small>
@@ -118,6 +125,15 @@ export function IncidentResponse({
           </Button>
         )}
       </section>
+      {!closed && g && !decision && (
+        <section className="response-strategy">
+          <h3>处理步骤</h3>
+          {g.steps.length ? (
+            <ol>{g.steps.map((step,index)=><li key={index}>{step}</li>)}</ol>
+          ) : <p>{g.strategy}</p>}
+          <p className="response-verdict"><strong>恢复判据</strong>　{g.recovery}</p>
+        </section>
+      )}
       {a.manualClosure && (
         <section className="response-actions">
           <h3>已手动关闭</h3>
@@ -175,6 +191,7 @@ export function IncidentResponse({
               {certificateActions.binding}
             </Button>
           )}
+          {!decision && a.memberRecheck && <p>最近原单复测 · {a.memberRecheck.status} · {dateTime(a.memberRecheck.requestedAt,true)}</p>}
           {!decision && mayAct && a.status === "待接手" && (
             <Button
               size="small"
@@ -212,10 +229,10 @@ export function IncidentResponse({
                     size="small"
                     variant={certificate && certificate.kind !== "registered" ? "secondary" : "primary"}
                     leadingIcon={RiRefreshLine}
-                    disabled={busy}
+                    disabled={busy || requested}
                     onClick={() => choose("probe")}
                   >
-                    {certificate?.kind === "binding" ? certificateActions.afterDeployment :
+                    {requested ? a.memberRecheck!.status : certificate?.kind === "binding" ? certificateActions.afterDeployment :
                       certificate ? certificateActions.recheck : "复测入口"}
                   </Button>
                 ) : (
@@ -227,6 +244,8 @@ export function IncidentResponse({
                     复核恢复
                   </Button>
                 )}
+                {a.handoffKind && <Button size="small" variant="secondary" disabled={busy}
+                  onClick={()=>choose("handoff")}>{handoffLabel}</Button>}
                 {demo && latest?.status !== "恢复" && (
                   <Button
                     size="small"
@@ -248,15 +267,15 @@ export function IncidentResponse({
             <div className="confirm-box" role="group" aria-label="执行确认">
               <strong>
                 {current
-                  ? decision.kind === "probe"
+                  ? decision.kind === "handoff" ? (a.handoffKind==="queue" ? "确认交回待接手队列？" : "确认转交给 "+recipientLabel+"？") : decision.kind === "probe"
                     ? "确认执行入口复测？"
                     : "登记由你跟进人工换证？"
                   : "方案或处理状态已有更新"}
               </strong>
               {current && (
                 <p>
-                  {decision.kind === "probe"
-                    ? "将重新访问 " +
+                  {decision.kind === "handoff" ? (a.handoffKind==="queue" ? "本单将回到待接手列表，有处置权限的同事可以在原单接手。" : "原告警和已有记录保留，接手人将更新为该值守人员。") : decision.kind === "probe"
+                    ? (member ? "由原值守机重新访问 " : "将重新访问 ") +
                       a.target +
                       "，按登记的探针检查并记录结果。此步骤只读，符合恢复判据时会自动关单。"
                     : "确认后，工作台会把跟进记录写入本单。证书需要在实际入口部署，完成后再复测。"}{" "}
@@ -265,7 +284,7 @@ export function IncidentResponse({
               <div className="action-wrap">
                 {current && (
                   <Button size="small" disabled={busy} onClick={confirm}>
-                    {decision.kind === "probe" ? "确认执行" : "确认登记"}
+                    {decision.kind === "handoff" ? "确认转交" : decision.kind === "probe" ? "确认执行" : "确认登记"}
                   </Button>
                 )}
                 <Button
@@ -279,25 +298,6 @@ export function IncidentResponse({
               </div>
             </div>
           )}
-        </section>
-      )}
-      {!closed && g && (
-        <section className="response-strategy">
-          <h3>建议方案</h3>
-          <p>{g.strategy}</p>
-          {g.steps.length > 0 && (
-            <details>
-              <summary>查看操作步骤</summary>
-              <ol>
-                {g.steps.map((step) => (
-                  <li key={step}>{step}</li>
-                ))}
-              </ol>
-            </details>
-          )}
-          <p className="response-verdict">
-            <strong>恢复判据</strong> {g.recovery}
-          </p>
         </section>
       )}
     </div>

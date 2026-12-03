@@ -30,6 +30,14 @@ pnpm demo
 
 证书边缘执行器从部署机的策略文件读取站点、证书路径与允许的入口。使用容器处理挑战或重载 Nginx 时，需在对应站点配置中填写 `gatewayContainer`。
 
+使用 Windows Docker 网关接收已签发证书时，在部署端将 `pull-windows-origin.ps1` 与 `windows-origin.py` 放到同一受保护目录。将核实过的 SSH 主机公钥保存为 `known-hosts`，将专用交付密钥保存为 `edge-key`，并将读取权限限制在运行任务的账号。按实际环境填写下方的 SSH 账号、网关容器与证书域名。
+
+```powershell
+.\pull-windows-origin.ps1 -EdgeTarget 'certificate-reader@edge.example.org' -GatewayContainer 'gateway' -CertificateDomain 'ops.example.org'
+```
+
+网关容器需要 Python、OpenSSL、Nginx，以及与域名对应的 Let's Encrypt 证书目录。脚本校验证书、密钥、证书链和网关实际提供的证书，然后在脚本目录写入本次结果。
+
 ## 先选入口
 
 | 你要做的事 | 从哪里开始 | 能做什么 |

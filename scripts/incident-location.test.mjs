@@ -13,7 +13,7 @@ import { observe } from "../server/rules.ts";
 import { TeamIdentity } from "../server/team-identity.ts";
 import { TeamMembers, teamDirectory } from "../server/team-members.ts";
 import { deliverMemberNotices } from "../server/team-notifications.ts";
-import { incidentLocationLines } from "../src/domain/incident-location.ts";
+import { incidentContext, incidentLocationLines } from "../src/domain/incident-location.ts";
 import { emptyWorkspace } from "../src/domain/model.ts";
 
 const project = {id:"location", name:"服务器归属联调", owner:"主责", backup:"后备"};
@@ -63,8 +63,8 @@ test("历史告警按账号及项目授权定位主机、绑定和共享入口�
   assert.deepEqual(lines(direct.id),["服务器 入口主机 A · 公网 IP 192.0.2.21 · 私网 IP 10.8.0.21 · 私网 IP 2001:db8::21 · 监控对象"]);
   assert.deepEqual(lines(service.id),["服务器 入口主机 B · 公网 IP 192.0.2.22 · 服务或采集绑定"]);
   assert.deepEqual(lines(gateway.id),[
-    "服务器 入口主机 A · 公网 IP 192.0.2.21 · 私网 IP 10.8.0.21 · 私网 IP 2001:db8::21 · Nginx 站点配置",
-    "服务器 入口主机 B · 公网 IP 192.0.2.22 · Nginx 站点配置", "登记入口 https://"+domain, "入口后端服务器待核对",
+    "服务器 入口主机 A · 公网 IP 192.0.2.21 · 私网 IP 10.8.0.21 · 私网 IP 2001:db8::21 · 站点配置",
+    "服务器 入口主机 B · 公网 IP 192.0.2.22 · 站点配置", "登记入口 https://"+domain, "入口后端服务器待核对",
   ]);
   assert.deepEqual(lines(unknown.id),["服务器与 IP 待核对"]);
   assert.deepEqual(lines(limited.id),["登记入口 IP 203.0.113.55","入口后端服务器待核对"]);
@@ -185,4 +185,74 @@ test("成员端最终企微卡只带原账号的主机和 IP，并保留带账�
   assert.equal(active.notices[0].providerId,receipt.msgid);
   assert.equal(active.notices[0].status,"接口受理");
   await writeEvidence("企微成员最终卡片与隔离回执.json",{incident:active.id,source:account,...samples[0],workbenchReceipt:active.notices[0]});
+});
+
+test("原证书单以同项目同域名重建站点、执行器本机 TLS 及实际部署回执，不混入同名资源",()=>{
+  const domain="orders.example.org", target="tls-orders", first=Date.now()-1000;
+  const other={...project,id:"foreign",name:"其他客户"};
+  const incident=(s)=>{const x=add(s,target,"证书续签失败",first);x.title=domain+" · 证书续签失败";x.last=first+900;return x;};
+  const state=emptyWorkspace(), x=incident(state);
+  const job={id:target,kind:"certificate",project:project.id,domain,certificateSsh:{host:"192.0.2.21",
+    identityFile:"/hidden/private-key",knownHostsFile:"/hidden/known_hosts"}};
+  const c={...config,projects:[project,other],jobs:[job,{...job,project:other.id,certificateSsh:{host:"198.51.100.222"}}]};
+  const bindings=[{name:"本机入口",ip:"127.0.0.1",port:443},{name:"IPv6 本机",ip:"::1",port:8443},
+    {name:"独立监听",ip:"192.0.2.22",port:10443}];
+  const receipt={id:"job/"+project.id+"/"+target,code:target,name:"证书任务",project:project.id,module:"domains",
+    group:"证书续期",fields:[],execution:{domain},certificateEvidence:{bindings}};
+  state.resources.push(hostA,hostB,receipt);
+  state.resources.push({...hostB,id:"observed-certificate",module:"domains",group:"证书续期",code:domain,
+    fields:[["来源主机",hostA.code],["路径","/another/private-file"]]});
+  state.resources.push({...hostA,id:"foreign-copy",project:other.id,fields:[["公网 IP","198.51.100.222"]]});
+  state.resources.push({...hostB,id:"other-site",module:"domains",group:"证书续期",code:"other.example.org",
+    fields:[["来源主机",hostB.code]]});
+  const view=()=>{const copy=structuredClone(state);visibleData(copy,c);return incidentContext(copy.incidents.find(a=>a.id===x.id));};
+  const before=view();
+  assert.equal(before.project,project.name);
+  assert.equal(before.domain,domain);assert.equal(before.object,domain);
+  assert.equal(before.siteHosts.length,1);assert.match(before.siteHosts[0],/入口主机 A/);
+  assert.equal(before.hosts.length,0);
+  assert(before.observed.some(l=>/本机入口.*签发执行器本机.*443 端口.*192\.0\.2\.21.*入口主机 A/.test(l)));
+  assert(before.observed.some(l=>/IPv6 本机.*签发执行器本机.*8443 端口/.test(l)));
+  assert(before.observed.some(l=>l.includes("192.0.2.22:10443")));
+  assert.deepEqual(before.deployment,[]);assert(before.unknown.includes("证书部署入口待核对"));
+  assert.match(before.issuer[0],/签发执行器 IP 192\.0\.2\.21 · 同址台账主机 入口主机 A/);
+  assert.doesNotMatch(JSON.stringify(before),/127\.0\.0\.1|::1[^0-9]|private-|known_hosts|198\.51\.100\.222|other\.example/);
+
+  const run={id:"job-run",at:first+100,project:project.id,target,certificate:{domain,server:"SSH · 192.0.2.21",
+    steps:[{at:first+100,operation:"deploy",entry:"独立监听",result:"成功"}],endpoints:[bindings[2]]}};
+  state.runs.push(run);
+  assert.match(view().deployment[0],/部署回执 · 独立监听 成功 · 192\.0\.2\.22:10443 · 同址台账主机 入口主机 B/);
+  state.resources.push({...hostB,id:"second-visible",code:"i-second",name:"同址第二台"});
+  assert.match(view().deployment[0],/同址台账主机有多个/);
+  assert.doesNotMatch(view().deployment[0],/入口主机 B|同址第二台/);
+
+  // 相同任务编号改绑新域名后，历史单仍读取原单域名，不引用新执行器和新握手。
+  c.jobs[0]={...job,domain:"replacement.example.org",certificateSsh:{host:"198.51.100.111"}};
+  receipt.execution.domain=c.jobs[0].domain;
+  receipt.certificateEvidence.bindings=[{name:"新任务",ip:"198.51.100.111",port:443}];
+  const past=view();
+  assert.equal(past.domain,domain);assert.doesNotMatch(JSON.stringify(past),/replacement|198\.51\.100\.111|新任务/);
+  state.runs=[];c.jobs=[];
+  assert.equal(view().domain,domain);assert.equal(view().issuer.length,0);assert.equal(view().deployment.length,0);
+  state.resources.push({id:"deny-domain",fields:[],project:project.id,module:"access",time:first,grant:{member:c.operator,target:domain,operation:"view",effect:"deny"}});
+  assert.equal(view().domain,undefined);assert.deepEqual(view().siteHosts,[]);assert.deepEqual(view().issuer,[]);
+});
+
+test("同项目共享域名有多个签发任务时不猜签发服务器，SSH 与登记服务名按精确对象展示",()=>{
+  const s=emptyWorkspace(), domain="shared.example.org";
+  const cert=add(s,domain,"证书续签失败");
+  const hostReading=add(s,hostA.code,"主机容量");
+  const alert=add(s,"public-check","订单可用性");
+  s.resources.push(hostA,hostB);
+  const c={...config,expectedServices:[{project:project.id,target:alert.target,name:"订单查询"}],
+    probes:[{project:project.id,target:alert.target,rule:alert.rule,url:"https://"+domain+"/private?secret=do-not-expose"}],
+    jobs:[hostA,hostB].map((h,i)=>({project:project.id,id:"job"+i,kind:"certificate",domain,certificateSsh:{host:h.fields[0][1]}}))};
+  const views=()=>{const v=structuredClone(s);visibleData(v,c);return new Map(v.incidents.map(a=>[a.id,incidentContext(a)]));};
+  const m=views();
+  assert.deepEqual(m.get(cert.id).issuer,[]);assert.equal(m.get(hostReading.id).object,hostA.name);
+  assert.equal(m.get(alert.id).object,"订单查询");assert.equal(m.get(alert.id).domain,domain);
+  assert.deepEqual(m.get(alert.id).hosts,[]);assert(!JSON.stringify(m.get(alert.id)).includes("private"));
+  c.jobs.pop();assert.match(views().get(cert.id).issuer[0],/192\.0\.2\.21/);
+  s.resources.push({id:"deny-job",fields:[],project:project.id,module:"access",time:Date.now(),grant:{member:c.operator,target:"job0",operation:"view",effect:"deny"}});
+  assert.deepEqual(views().get(cert.id).issuer,[]);
 });

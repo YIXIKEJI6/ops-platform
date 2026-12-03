@@ -9,11 +9,12 @@ import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import test from "node:test";
 import {buildTeamServer} from "../server/team-server.ts";
-import {jobKey,validateJobs} from "../server/operations.ts";
+import {decide,jobKey,validateJobs} from "../server/operations.ts";
 import {TeamIdentity} from "../server/team-identity.ts";
 import {inspectHost} from "../server/host-agent.ts";
 import {openStore} from "../server/db.ts";
 import {runCertificateRenewals} from "../server/team-certificates.ts";
+import {escalate} from "../server/rules.ts";
 
 const project={id:"cert-fixture",name:"证书验收",owner:"成员/owner",backup:""};
 const token="fixture-adapter-token-for-certificates";
@@ -31,7 +32,7 @@ async function listen(server,port=0) {
 }
 const close=server=>new Promise(resolve=>server.close(resolve));
 
-async function scenario(t,{trustNew=true,deferInspect,expiresAt=Date.now()-2*day,failures=0,withWecom=false,renewDays}={}) {
+async function scenario(t,{trustNew=true,deferInspect,expiresAt=Date.now()-2*day,failures=0,withWecom=false,renewDays,withBackup=false}={}) {
   const old="1".repeat(64), candidate="2".repeat(64);
   let issued=false,deployed=false;
   let issueAttempts=0;
@@ -91,7 +92,8 @@ async function scenario(t,{trustNew=true,deferInspect,expiresAt=Date.now()-2*day
   validateJobs([registered],[project.id]);
   validateJobs([{...registered,project:"team-00000000-0000-0000-0000-000000000000"}],[]);
   assert.throws(()=>validateJobs([registered,{...registered,id:"parallel",managedBy:undefined}],[project.id]));
-  const config={operator:project.owner,projects:[project],contacts:{},routes:[],jobs:[registered],keyMinutes:10,urgentMinutes:5};
+  const config={operator:project.owner,projects:[withBackup ? {...project,backup:"项目备班"} : project],
+    contacts:withBackup ? {"项目备班":{userId:"backup"}} : {},routes:[],jobs:[registered],keyMinutes:10,urgentMinutes:5};
   const base=mkdtempSync(join(tmpdir(),"yx-managed-tls-"));
   process.env[job.tokenEnv]=token;
   const portProbe=createServer();
@@ -124,15 +126,42 @@ async function scenario(t,{trustNew=true,deferInspect,expiresAt=Date.now()-2*day
   const renew=(cookie,id)=>req("/api/action",{mode:"live",action:"certificateRenewNow",project:project.id,id},cookie);
   const moveExpiry=at=>{expiresAt=at;};
   const due=()=>app.store.change("live",s=>{for (const clock of Object.values(s.operationClocks ?? {})) clock.next=Date.now();});
-  return {app,operations,login,state,toggle,renew,moveExpiry,due,notifications};
+  return {app,operations,login,state,toggle,renew,moveExpiry,due,notifications,req};
 }
+
+test("入口文案区分现有健康证书、缺少证据、待签发及与目标指纹不一致",()=>{
+  const now=Date.now(), old="1".repeat(64), expected="2".repeat(64);
+  const expiresAt=now+30*day;
+  const edge={id:"公网入口",observed:old,verified:true,safeRetry:true};
+  const upstream={id:"Windows 上游",observed:old,verified:true,safeRetry:true};
+  const good={complete:true,expiresAt,bindings:[edge,upstream]};
+  const labels=plan=>Object.fromEntries(plan.fields);
+  assert.deepEqual(labels(decide(job,good,now,false)),{"入口 公网入口":"当前证书有效","入口 Windows 上游":"当前证书有效"});
+  const missing=decide(job,{...good,bindings:[{...edge,observed:undefined},upstream]},now,false);
+  assert.equal(missing.status,"待核查");
+  assert.equal(labels(missing)["入口 公网入口"],"入口证据待核对");
+  const due={...good,expiresAt:now+2*day,issueSafe:true};
+  assert.equal(labels(decide(job,due,now,false))["入口 公网入口"],"当前证书有效 · 等待签发目标");
+  const partial=decide(job,{...due,expected,bindings:[edge,{...upstream,observed:expected}]},now,false);
+  assert.equal(partial.status,"部分生效");
+  assert.equal(partial.target,"公网入口");
+  assert.deepEqual(labels(partial),{"入口 公网入口":"与目标证书指纹不一致","入口 Windows 上游":"新证书已生效"});
+  const untrusted=decide(job,{...due,expected,bindings:[edge,{...upstream,observed:expected,verified:false}]},now,false);
+  assert.equal(labels(untrusted)["入口 Windows 上游"],"目标证书 TLS 校验待核对");
+  assert.equal(labels(decide({...job,managedBy:undefined},good,now,false))["入口 公网入口"],"当前证书待更新");
+});
 
 test("成员证书默认自动续签，过期后按登记入口签发部署并复验",async t=>{
   const {app,operations,login,state}=await scenario(t);
   const cookie=await login("owner");
   const view=await state(cookie);
   const managed=view.resources.find(r=>r.id==="managed-tls");
-  assert.deepEqual(managed.certificateRenewal,{domain,enabled:true,connected:true,editable:true,status:"等待检查",renewDays:5,canRenew:true});
+  const {reason,server,registration,state:disposition,...renewal}=managed.certificateRenewal;
+  assert.deepEqual(renewal,{domain,enabled:true,connected:true,editable:true,status:"等待检查",renewDays:5,canRenew:true,canCheck:true});
+  assert.equal(disposition,"check");
+  assert.equal(registration,jobKey(job));
+  assert.match(reason,/待取得当前入口/);
+  assert.match(server,/127\.0\.0\.1/);
   assert.equal(view.resources.find(r=>r.id==="observed-tls").certificateRenewal.status,"签发通道未绑定");
   assert.equal(view.resources.find(r=>r.id==="observed-tls").certificateRenewal.connected,false);
   assert.equal(view.certificateAutoRenew,undefined);
@@ -307,6 +336,91 @@ test("前 5 天启动、剩余 3 天发送一次告警，失败后持续续签�
   active=app.store.load("live").incidents[0];
   assert.equal(active.status,"已恢复");
   assert.equal((await state(owner)).resources.find(r=>r.id==="managed-tls").status,"未到期");
+});
+
+test("成员独立值守在主责超时后向绑定的后备投递一次；原失败关单后只为新失败建单",async t=>{
+  const {app,operations,login,state,due,notifications,req}=await scenario(t,{failures:3,withWecom:true,withBackup:true});
+  const owner=await login("owner");
+  await login("backup");
+  await app.renewCertificates();
+  await app.deliverNotifications();
+  const first=app.store.load("live").incidents[0];
+  assert.deepEqual(notifications.map(message=>message.touser),["owner"]);
+  assert.equal(first.backup,"成员/backup");
+  assert.equal(first.awaitingDispatch,false);
+  app.store.change("live",s=>{s.incidents[0].deadline=Date.now()-1;});
+  await app.deliverNotifications();
+  await app.deliverNotifications();
+  assert.deepEqual(notifications.map(message=>message.touser),["owner","backup"]);
+  assert.equal(app.store.load("live").incidents[0].notices.at(-1).status,"接口受理");
+  const current=(await state(owner)).incidents.find(row=>row.id===first.id);
+  const closed=await req("/api/action",{mode:"live",action:"closeIncident",id:first.id,
+    revision:current.guide.reviewRevision,note:"已记录本次失败的处理"},owner);
+  assert.equal(closed.status,200);
+  const before=operations.length;
+  await app.renewCertificates();
+  await app.deliverNotifications();
+  const previous=app.store.load("live").incidents;
+  assert.deepEqual(previous.map(row=>row.status),["已解除"]);
+  assert.equal(operations.length,before);
+  assert.equal(notifications.length,2);
+  due();
+  await app.renewCertificates();
+  await app.deliverNotifications();
+  const after=app.store.load("live").incidents;
+  assert.deepEqual(after.map(row=>row.status),["待接手","已解除"]);
+  assert.notEqual(after[0].id,first.id);
+  assert.deepEqual(notifications.map(message=>message.touser),["owner","backup","owner"]);
+});
+
+test("成员主责暂停企微后启动后备计时，接手后停止升级",async t=>{
+  const {app,login,notifications,req}=await scenario(t,{failures:2,withWecom:true,withBackup:true});
+  const owner=await login("owner");
+  const backup=await login("backup");
+  assert.equal((await req("/api/action",{mode:"live",action:"memberWecomNotifications",enabled:false},owner)).status,200);
+  await app.renewCertificates();
+  await app.deliverNotifications();
+  const first=app.store.load("live").incidents[0];
+  assert.equal(first.awaitingDispatch,false);
+  assert.equal(first.notices[0].status,"已取消");
+  assert.deepEqual(notifications,[]);
+  assert.equal((await req("/api/action",{mode:"live",action:"claim",id:first.id},backup)).status,200);
+  app.store.change("live",s=>{s.incidents[0].deadline=Date.now()-1;});
+  await app.deliverNotifications();
+  assert.deepEqual(notifications,[]);
+  assert.equal(app.store.load("live").incidents[0].escalated,false);
+});
+
+test("旧版漏发的后备通知沿用原编号补送，并尊重现有接收开关",async t=>{
+  const {app,login,notifications,req}=await scenario(t,{failures:2,withWecom:true,withBackup:true});
+  await login("owner");
+  const backup=await login("backup");
+  await app.renewCertificates();
+  await app.deliverNotifications();
+  const noticeId=app.store.change("live",s=>{
+    const incident=s.incidents[0];
+    incident.backup="项目备班";
+    incident.deadline=Date.now()-1;
+    escalate(s,"live",Date.now());
+    const notice=incident.notices.at(-1);
+    notice.status="已取消";
+    notice.detail="已暂停接收、原单已结束或收件人已变化。";
+    return notice.id;
+  });
+  await app.deliverNotifications();
+  await app.deliverNotifications();
+  assert.deepEqual(notifications.map(message=>message.touser),["owner","backup"]);
+  assert.equal(app.store.load("live").incidents[0].notices.find(n=>n.id===noticeId).status,"接口受理");
+  assert.equal((await req("/api/action",{mode:"live",action:"memberWecomNotifications",enabled:false},backup)).status,200);
+  app.store.change("live",s=>{
+    const notice=s.incidents[0].notices.find(n=>n.id===noticeId);
+    delete notice.providerId;
+    notice.status="已取消";notice.detail="已暂停接收、原单已结束或收件人已变化。";
+  });
+  await app.deliverNotifications();
+  await app.deliverNotifications();
+  assert.equal(app.store.load("live").incidents[0].notices.find(n=>n.id===noticeId).status,"已取消");
+  assert.equal(notifications.length,2);
 });
 
 test("手动模式支持已过期证书一键续签并避免重复签发",async t=>{

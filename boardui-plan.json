@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "mode": "new-admin",
+  "scopes": [
+    {
+      "entry": "src/app/member/page.tsx",
+      "kind": "page",
+      "expect": [
+        { "id": "lii/app-shell", "region": "已登录成员导航、外观和移动侧栏" },
+        { "id": "boardui/input", "region": "已有账号登录和 SSH 接入" },
+        { "id": "boardui/button", "region": "发起企业微信扫码登录或绑定、新建项目、添加与核验主机" },
+        { "id": "boardui/select", "region": "选择 SSH 主机所属项目" },
+        { "id": "boardui/modal", "region": "添加主机时新建项目或按在用和已收起状态管理项目" }
+      ],
+      "business": [
+        { "region": "成员入口", "reason": "扫码入口在独立登录卡片，使用企业微信官方页面展示二维码。登录后复用成员导航与深链接，原账号可扫码绑定。" }
+      ]
+    },
+    {
+      "entry": "src/app/page.tsx",
+      "kind": "page",
+      "expect": [
+        {
+          "id": "lii/app-shell",
+          "region": "总览与模块共用的导航、移动抽屉、外观设置"
+        },
+        {
+          "id": "boardui/button",
+          "region": "列表刷新、运行巡检、接手、复核及审批"
+        },
+        {
+          "id": "boardui/select",
+          "region": "项目、数据源与级别筛选"
+        },
+        {
+          "id": "boardui/input",
+          "region": "告警规则名称、条件、恢复阈值与指标上报标识"
+        },
+        {
+          "id": "boardui/counter",
+          "region": "活动告警和列表数量"
+        },
+        {
+          "id": "boardui/switch",
+          "region": "值守与通知页面的个人企微告警接收偏好"
+        },
+        {
+          "id": "boardui/chip",
+          "region": "告警级别、资源状态、通知反馈"
+        },
+        {
+          "id": "boardui/table",
+          "region": "告警、资源、任务和值守责任人列表"
+        },
+        {
+          "id": "boardui/search-field",
+          "region": "查询告警和资源"
+        },
+        {
+          "id": "boardui/segmented-control",
+          "region": "趋势时间与记录分类"
+        },
+        {
+          "id": "lii/detail-sheet",
+          "region": "跨模块共用的受控记录详情"
+        },
+        {
+          "id": "boardui/modal",
+          "region": "全局搜索和权限申请"
+        }
+      ],
+      "business": [
+        {
+          "region": "统一操作记录",
+          "reason": "在操作审计的一张 BoardUI Table 中按时间展示成员请求及项目操作，复用搜索、状态、分页和记录详情。操作人展示已核实的企微名称与实际来源 IP。"
+        },
+        {
+          "region": "场景联调与真实处置记录",
+          "reason": "按项目和告警显示巡检、定位、企微、接手及恢复结果。复用 BoardUI Select、Chip 与 Button 查看证据和打开原单，资源接入和隔离测试按需展开。"
+        },
+        {
+          "region": "域名绑定与证书清单",
+          "reason": "复用页签、表格、项目筛选、计划设置弹窗及详情。项目按当前资源分类过滤，巡检计划可改周期、暂停和查结果。主机只读盘点与已登记巡检按实际来源展示，可在详情核对配置路径、监听证书、DNS 和采集时间。"
+        },
+        {
+          "region": "总览待办与监控范围",
+          "reason": "总览的项目筛选按当前账号可见的纳管主机、已接入服务、容器和待处理告警取数。主机详情可核对采集周期、连接时间、工作台重启后的首轮读数，并可在等待解锁时复制本机命令。资源趋势按需展开，缺少连续观测的时段留白。"
+        },
+        {
+          "region": "跨模块数据与操作",
+          "reason": "费用按明细唯一编号核算，项目权限、备份恢复、证书和镜像各自保留业务字段。详情动作回写原对象和审计。"
+        },
+        {
+          "region": "通知与观测",
+          "reason": "告警列表及企微卡片打开的详情都提供手动关闭入口。复用 BoardUI Button 和 Textarea 登记原因，保留操作者、时间与重复观测，原单可重新启用。SegmentedControl 用于核实待上线或实际故障。"
+        },
+        {
+          "region": "独立值守",
+          "reason": "在值守状态按检查对象显示观测、发现时间和兜底回执。复用 BoardUI Chip、Button 和 Input，管理员可调整发现时限。"
+        },
+        {
+          "region": "监控告警规则与主机趋势",
+          "reason": "告警规则内筛选待接入、已接入和已移除。用 DetailSheet 查看已发现指标，从有效采样直接进入复用的规则表单。复用 Table、Input、Select、Chip、SegmentedControl 与 Button。主机趋势按真实观测显示，图表定位同一主机和规则指标。"
+        }
+      ]
+    },
+    {
+      "entry": "src/app/_components/forms.tsx",
+      "kind": "component",
+      "export": "PermissionRequestFields",
+      "expect": [
+        {
+          "id": "boardui/input",
+          "region": "输入已知项目编号以提交权限申请"
+        },
+        {
+          "id": "boardui/textarea",
+          "region": "申请用途、驳回后修订"
+        }
+      ],
+      "business": [
+        {
+          "region": "权限申请窗口",
+          "reason": "从成员与权限的申请入口打开。Modal 通过 React Aria 的渲染函数传递表单，用具名表单与窗口交互核对。"
+        }
+      ]
+    }
+  ],
+  "themeFiles": ["src/styles/ops-tokens.css"]
+}

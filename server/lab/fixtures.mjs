@@ -247,7 +247,7 @@ export async function fixtures(root, id, token) {
           });
         if (path.endsWith("/agent/get")) return send(200, { errcode: 0, agentid: 1, close: 0 });
         if (path.endsWith("/message/send")) {
-          if (cardProbe.rejectSend && b.template_card?.main_title?.desc?.startsWith("card-service · ")) {
+          if (cardProbe.rejectSend && b.template_card?.main_title?.title?.includes("处置卡演练")) {
             cardProbe.rejected++;
             return send(200, { errcode: 60020, errmsg: "not allow to access from ip: 192.0.2.8" });
           }

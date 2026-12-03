@@ -429,7 +429,10 @@ export function visibleData(s: Workspace, c: LiveConfig) {
   });
   const canView = (project: string, target: string) => can(project, target, "view");
   attachIncidentLocations(s, c, canView);
-  for (const r of s.resources) if (r.certificateEvidence) delete r.certificateEvidence.bindings;
+  for (const r of s.resources) if (r.certificateEvidence) {
+    delete r.certificateEvidence.bindings;
+    delete r.certificateEvidence.endpoints;
+  }
   projectDomainRecords(s, c, canView);
   projectBackupSources(s, c);
   for (const a of s.incidents) {

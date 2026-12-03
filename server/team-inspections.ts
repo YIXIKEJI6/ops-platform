@@ -8,12 +8,13 @@ import type { Project, Resource, Run, Snapshot, Workspace } from "../src/domain/
 import type { LiveConfig } from "./config.ts";
 import type { accountStore } from "./db.ts";
 import { InspectionStore, validPeriod } from "./inspection-store.ts";
-import { readHost } from "./team-hosts.ts";
-import type { PasswordHosts } from "./team-password-host.ts";
+import { requireUniqueEnabledHost, type teamCollector } from "./team-hosts.ts";
 import { audit, Problem } from "./rules.ts";
 import { authority } from "./access.ts";
 import { actorOf, type TeamMembers, type TeamMember } from "./team-members.ts";
-import { includeArchivedHistory, teamScope } from "./team-workspace.ts";
+import { includeArchivedHistory, memberCanRecheck, teamScope } from "./team-workspace.ts";
+
+import { hasPendingRecheck, processRechecks, type RecheckReceipt } from "./member-rechecks.ts";
 
 type Source={id:string;store:ReturnType<typeof accountStore>;config:LiveConfig;extra:Project[]};
 const books=new WeakMap<DatabaseSync,InspectionStore>();
@@ -101,6 +102,7 @@ export function changeInspection(source:Source,members:TeamMembers,principal:Pri
       if(input.revision!==p.revision)throw new Problem("主机计划已变化，请刷新。",409);
       if(!validPeriod(input.seconds,"host",true)||typeof input.enabled!=="boolean")throw new Problem("主机采集周期为 30 至 3600 秒。");
       if(input.enabled && h.issue && ["identity","password","storage"].includes(h.issue))throw new Problem("请先在接入监控中修复主机登录。",409);
+      if(input.enabled)requireUniqueEnabledHost(raw,host);
       h.intervalSeconds=input.seconds;h.enabled=input.enabled;h.generation=(h.generation??0)+1;h.planRevision=randomUUID();
       h.next=Date.now()+h.intervalSeconds*1000;
       host.status=h.enabled?"等待采集":"已暂停";host.tone=h.enabled?"info":"muted";
@@ -116,16 +118,23 @@ export function authorizeStation(base:string,authorization:unknown){
   if(!/^[a-f0-9]{64}$/.test(digest)||typeof authorization!=="string"||!/^Bearer [a-f0-9]{64}$/.test(authorization) ||
     !timingSafeEqual(Buffer.from(digest,"hex"),createHash("sha256").update(authorization.slice(7)).digest()))throw new Problem("值守机未配对。",403);
 }
-export function receiveStation(source:Source,body:Record<string,unknown>){
+export function receiveStation(source:Source,body:Record<string,unknown>,members?:TeamMembers){
   const book=bookFor(source),plans=body.plans as NativeInspection[],runs=body.runs as Run[],receipts=body.receipts as InspectionOutcome[];
   if(!Array.isArray(receipts)||receipts.length>40)throw new Problem("回执批次无效。");
-  return book.atomic(()=>{
+  const schedules=book.atomic(()=>{
     book.receive(plans,runs,new Set(source.config.projects.map(p=>p.id)));
     for(const out of receipts)book.finish("station",out);
     return {accepted:receipts.map(o=>o.id),overrides:book.overrides(),claims:book.claim(plans.filter(p=>!p.complete),"station")};
   });
+  if(!members || body.recheckVersion!==1) return schedules;
+  const incoming=body.rechecks as RecheckReceipt[] ?? [];
+  if(!Array.isArray(incoming)) throw new Problem("原单复测回执批次无效。");
+  const rechecks=incoming.length || hasPendingRecheck(source.store.load("live")) ?
+    source.store.change("live",s=>processRechecks(s,source.config,(st,a,actor)=>memberCanRecheck(st,source.config,members,a,actor),incoming)) :
+    {accepted:[],claims:[]};
+  return {...schedules,rechecks};
 }
-export async function executeCloudInspections(source:Source,dir:string,passwords:PasswordHosts){
+export async function executeCloudInspections(source:Source,collect?:ReturnType<typeof teamCollector>){
   const book=bookFor(source),raw=source.store.load("live"),{targets,hosts}=catalog(source,raw,book);
   const jobs=book.claim(targets,"cloud");
   await Promise.all(jobs.map(async job=>{
@@ -133,13 +142,11 @@ export async function executeCloudInspections(source:Source,dir:string,passwords
     try {
       const host=hosts.get(job.target);
       if(host?.teamHost){
-        if(!host.teamHost.enabled || !host.teamHost.verified)detail="主机采集已停止或尚未验证。";
+        if(!collect || !host.teamHost.enabled || !host.teamHost.verified)detail="主机采集已停止或尚未验证。";
         else{
-          const m=await readHost(dir,host,passwords);
-          const current=source.store.load("live").resources.find(r=>r.id===host.id)?.teamHost;
-          if(current?.enabled && current.generation===host.teamHost.generation){
-            result="成功";detail="本次已通过 SSH 取得新读数。CPU "+m.cpu+"%，系统盘 "+(100*m.rootDiskUsedKiB/m.rootDiskKiB).toFixed(1)+"%，运行 "+m.uptimeSeconds+" 秒。";
-          }else detail="读取期间主机登记已变化。";
+          const receipt=await collect(host.id,"inspection");
+          if(receipt){result="成功";detail=receipt.detail;}
+          else detail="主机采集已停止或尚未验证。";
         }
       }else{
         const row=raw.resources.find(r=>"METRIC-"+r.id===job.target && r.project===job.project);
@@ -148,7 +155,7 @@ export async function executeCloudInspections(source:Source,dir:string,passwords
           result="成功";detail="已核实云监控观测 "+new Date(m.at).toISOString()+"，CPU "+(m.cpu??"—")+"%，内存 "+(m.mem??"—")+"%。";
         }else detail="当前没有在有效期内的云监控指标。";
       }
-    }catch{result="失败";detail="本次只读 SSH 采集未完成，请核对接入状态。";}
+    }catch(error){result="失败";detail=error instanceof Problem ? error.message : "本次只读 SSH 采集未完成，请核对接入状态。";}
     book.finish("cloud",{id:job.id,result,detail,at:Date.now()});
   }));
 }
